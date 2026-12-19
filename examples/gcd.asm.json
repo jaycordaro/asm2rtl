@@ -1,0 +1,267 @@
+{
+ "format": "asm2rtl",
+ "version": 1,
+ "module": "gcd",
+ "clock": "clk",
+ "reset": "rst_n",
+ "reset_style": "async_low",
+ "encoding": "binary",
+ "reset_state": 1,
+ "state_var": "state",
+ "internal_reset": false,
+ "other_logic": "",
+ "blocks": [
+  {
+   "id": 1,
+   "kind": "state",
+   "x": 0,
+   "y": 0,
+   "name": "S_IDLE",
+   "actions": "ready",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 2,
+   "kind": "decision",
+   "x": 0,
+   "y": 120,
+   "name": "",
+   "actions": "",
+   "cond": "start",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  },
+  {
+   "id": 3,
+   "kind": "output",
+   "x": 0,
+   "y": 250,
+   "name": "",
+   "actions": "a <= a_in\nb <= b_in",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 4,
+   "kind": "state",
+   "x": 0,
+   "y": 370,
+   "name": "S_CALC",
+   "actions": "",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 5,
+   "kind": "decision",
+   "x": 0,
+   "y": 470,
+   "name": "",
+   "actions": "",
+   "cond": "b == 0",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 6,
+   "kind": "decision",
+   "x": 260,
+   "y": 570,
+   "name": "",
+   "actions": "",
+   "cond": "a < b",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 7,
+   "kind": "output",
+   "x": 260,
+   "y": 700,
+   "name": "",
+   "actions": "a <= b\nb <= a",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 8,
+   "kind": "output",
+   "x": 460,
+   "y": 700,
+   "name": "",
+   "actions": "a <= a - b",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 9,
+   "kind": "state",
+   "x": 0,
+   "y": 700,
+   "name": "S_DONE",
+   "actions": "done\nresult = a",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  }
+ ],
+ "edges": [
+  {
+   "src": 1,
+   "port": "out",
+   "dst": 2
+  },
+  {
+   "src": 2,
+   "port": "true",
+   "dst": 3
+  },
+  {
+   "src": 2,
+   "port": "false",
+   "dst": 1
+  },
+  {
+   "src": 3,
+   "port": "out",
+   "dst": 4
+  },
+  {
+   "src": 4,
+   "port": "out",
+   "dst": 5
+  },
+  {
+   "src": 5,
+   "port": "true",
+   "dst": 9
+  },
+  {
+   "src": 5,
+   "port": "false",
+   "dst": 6
+  },
+  {
+   "src": 6,
+   "port": "true",
+   "dst": 7
+  },
+  {
+   "src": 6,
+   "port": "false",
+   "dst": 8
+  },
+  {
+   "src": 7,
+   "port": "out",
+   "dst": 4
+  },
+  {
+   "src": 8,
+   "port": "out",
+   "dst": 4
+  },
+  {
+   "src": 9,
+   "port": "out",
+   "dst": 1
+  }
+ ],
+ "signals": [
+  {
+   "name": "start",
+   "direction": "input",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "a_in",
+   "direction": "input",
+   "width": "W",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "b_in",
+   "direction": "input",
+   "width": "W",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "ready",
+   "direction": "output",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "done",
+   "direction": "output",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "result",
+   "direction": "output",
+   "width": "W",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "a",
+   "direction": "internal",
+   "width": "W",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "b",
+   "direction": "internal",
+   "width": "W",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  }
+ ],
+ "parameters": [
+  {
+   "name": "W",
+   "value": "8",
+   "type": "int",
+   "local": false
+  }
+ ]
+}

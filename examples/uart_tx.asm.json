@@ -1,0 +1,319 @@
+{
+ "format": "asm2rtl",
+ "version": 1,
+ "module": "uart_tx",
+ "clock": "clk",
+ "reset": "rst_n",
+ "reset_style": "async_low",
+ "encoding": "binary",
+ "reset_state": 1,
+ "state_var": "state",
+ "internal_reset": false,
+ "other_logic": "",
+ "blocks": [
+  {
+   "id": 1,
+   "kind": "state",
+   "x": 0,
+   "y": 0,
+   "name": "S_IDLE",
+   "actions": "ready",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 2,
+   "kind": "decision",
+   "x": 0,
+   "y": 120,
+   "name": "",
+   "actions": "",
+   "cond": "start",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  },
+  {
+   "id": 3,
+   "kind": "output",
+   "x": 0,
+   "y": 250,
+   "name": "",
+   "actions": "shift <= data\nbaud <= 0",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 4,
+   "kind": "state",
+   "x": 0,
+   "y": 370,
+   "name": "S_START",
+   "actions": "tx = 1'b0\nbaud <= baud + 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 5,
+   "kind": "decision",
+   "x": 0,
+   "y": 500,
+   "name": "",
+   "actions": "",
+   "cond": "baud == CLKS_PER_BIT - 1",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  },
+  {
+   "id": 6,
+   "kind": "output",
+   "x": 0,
+   "y": 630,
+   "name": "",
+   "actions": "baud <= 0\nbit_n <= 0",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 7,
+   "kind": "state",
+   "x": 480,
+   "y": 0,
+   "name": "S_DATA",
+   "actions": "tx = shift[0]\nbaud <= baud + 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 8,
+   "kind": "decision",
+   "x": 480,
+   "y": 130,
+   "name": "",
+   "actions": "",
+   "cond": "baud == CLKS_PER_BIT - 1",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  },
+  {
+   "id": 9,
+   "kind": "output",
+   "x": 480,
+   "y": 260,
+   "name": "",
+   "actions": "baud <= 0\nshift <= shift >> 1\nbit_n <= bit_n + 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 10,
+   "kind": "decision",
+   "x": 480,
+   "y": 390,
+   "name": "",
+   "actions": "",
+   "cond": "bit_n == 7",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 11,
+   "kind": "state",
+   "x": 480,
+   "y": 520,
+   "name": "S_STOP",
+   "actions": "tx = 1'b1\nbaud <= baud + 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 12,
+   "kind": "decision",
+   "x": 480,
+   "y": 650,
+   "name": "",
+   "actions": "",
+   "cond": "baud == CLKS_PER_BIT - 1",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  }
+ ],
+ "edges": [
+  {
+   "src": 1,
+   "port": "out",
+   "dst": 2
+  },
+  {
+   "src": 2,
+   "port": "true",
+   "dst": 3
+  },
+  {
+   "src": 2,
+   "port": "false",
+   "dst": 1
+  },
+  {
+   "src": 3,
+   "port": "out",
+   "dst": 4
+  },
+  {
+   "src": 4,
+   "port": "out",
+   "dst": 5
+  },
+  {
+   "src": 5,
+   "port": "true",
+   "dst": 6
+  },
+  {
+   "src": 5,
+   "port": "false",
+   "dst": 4
+  },
+  {
+   "src": 6,
+   "port": "out",
+   "dst": 7
+  },
+  {
+   "src": 7,
+   "port": "out",
+   "dst": 8
+  },
+  {
+   "src": 8,
+   "port": "true",
+   "dst": 9
+  },
+  {
+   "src": 8,
+   "port": "false",
+   "dst": 7
+  },
+  {
+   "src": 9,
+   "port": "out",
+   "dst": 10
+  },
+  {
+   "src": 10,
+   "port": "true",
+   "dst": 11
+  },
+  {
+   "src": 10,
+   "port": "false",
+   "dst": 7
+  },
+  {
+   "src": 11,
+   "port": "out",
+   "dst": 12
+  },
+  {
+   "src": 12,
+   "port": "true",
+   "dst": 1
+  },
+  {
+   "src": 12,
+   "port": "false",
+   "dst": 11
+  }
+ ],
+ "signals": [
+  {
+   "name": "start",
+   "direction": "input",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "data",
+   "direction": "input",
+   "width": "8",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "tx",
+   "direction": "output",
+   "width": "1",
+   "signed": false,
+   "value": "1'b1",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "ready",
+   "direction": "output",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "baud",
+   "direction": "internal",
+   "width": "$clog2(CLKS_PER_BIT)",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "bit_n",
+   "direction": "internal",
+   "width": "3",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "shift",
+   "direction": "internal",
+   "width": "8",
+   "signed": false,
+   "value": "none",
+   "array": "",
+   "external": false
+  }
+ ],
+ "parameters": [
+  {
+   "name": "CLKS_PER_BIT",
+   "value": "868",
+   "type": "int",
+   "local": false
+  }
+ ]
+}

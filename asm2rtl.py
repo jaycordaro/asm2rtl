@@ -1,0 +1,885 @@
+#!/usr/bin/env python3
+"""asm2rtl: draw an algorithmic state machine chart and get SystemVerilog.
+
+    python asm2rtl.py [chart.asm.json or design.sv]
+"""
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage, QKeySequence, QPainter,
+                         QPalette, QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter,
+                         QTextCharFormat)
+from PyQt6.QtSvg import QSvgGenerator
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
+                             QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
+                             QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+                             QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
+                             QVBoxLayout, QWidget)
+
+from asm_model import (DECISION, DIRECTIONS, ENCODINGS, KEYWORDS, OUTPUT, STATE, Chart, Parameter,
+                       Signal, undeclared, validate)
+from canvas import BAD, FILL, INK, KIND_NAMES, OPEN, ChartScene, ChartView, mono
+from layout import arrange
+from sv_gen import generate
+
+EXAMPLES = Path(__file__).resolve().parent / "examples"
+FILTER = "ASM chart (*.asm.json)"
+RTL_FILTER = "Verilog (*.sv *.v *.svh *.vh)"
+ACTION_HELP = ("One action per line:\n"
+               "busy\t\thigh in this cycle\n"
+               "sel = 2'd3\tset in this cycle\n"
+               "cnt <= cnt + 1\tregister, updates at the clock edge\n"
+               "for (int i = 0; i < N; i++) a[i] <= b[i]\n\t\tmany transfers at one clock edge")
+RESET_NAMES = {"async_low": "Asynchronous, active low", "async_high": "Asynchronous, active high",
+               "sync_low": "Synchronous, active low", "sync_high": "Synchronous, active high"}
+ENCODING_NAMES = {"binary": "Binary", "onehot": "One-hot", "gray": "Gray",
+                  "custom": "Custom (code in each state)"}
+
+
+class Highlighter(QSyntaxHighlighter):
+    def __init__(self, document, dark):
+        super().__init__(document)
+        colours = (("#79b8ff", "#ffab70", "#8b949e") if dark else ("#0550ae", "#953800", "#6e7781"))
+        self.rules = []
+        for pattern, colour in zip((r"\b(?:%s)\b" % "|".join(sorted(KEYWORDS)),
+                                    r"(?:\b\d+)?'[sS]?[bodhBODH][0-9a-fA-FxzXZ_]+|'[01]\b|\b\d+\b",
+                                    r"//.*|`\w+.*"), colours):
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(colour))
+            self.rules.append((re.compile(pattern), fmt))
+
+    def highlightBlock(self, text):
+        for pattern, fmt in self.rules:
+            for m in pattern.finditer(text):
+                self.setFormat(m.start(), m.end() - m.start(), fmt)
+
+
+def combo(items):
+    box = QComboBox()
+    for key, name in items.items():
+        box.addItem(name, key)
+    return box
+
+
+def choose(box, key):
+    box.setCurrentIndex(box.findData(key))
+
+
+class ActionEdit(QPlainTextEdit):
+    def __init__(self, placeholder):
+        super().__init__(placeholderText=placeholder)
+        self.setFont(mono())
+        self.setTabChangesFocus(True)
+
+
+class BlockPanel(QStackedWidget):
+    """Editor for the selected block."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window_, self.block, self.loading = window, None, False
+
+        hint = QLabel("Select a block to edit it.\n\n"
+                      "S, D and C place a state, decision or conditional output. Drag from the dot "
+                      "on a block to the next block to draw an arrow, or drop it on empty space to "
+                      "create the next block there.")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignTop)
+        hint.setMargin(12)
+        self.addWidget(hint)
+
+        self.name = QLineEdit(font=mono())
+        self.code = QLineEdit(font=mono(), placeholderText="only for custom encoding, e.g. 3'b101")
+        self.reset = QCheckBox("Reset state")
+        self.state_actions = ActionEdit(ACTION_HELP)
+        self.addWidget(self._form(("Name", self.name), ("Code", self.code), ("", self.reset),
+                                  ("Actions", self.state_actions)))
+        self.cond = QLineEdit(font=mono(), placeholderText="start && cnt == 0")
+        sides = {"bottom": "Bottom", "left": "Left", "right": "Right"}
+        self.true_side, self.false_side = combo(sides), combo(sides)
+        self.addWidget(self._form(("Condition", self.cond), ("1 (true) exit", self.true_side),
+                                  ("0 (false) exit", self.false_side)))
+        self.output_actions = ActionEdit(ACTION_HELP)
+        self.addWidget(self._form(("Actions", self.output_actions)))
+
+        self.name.textEdited.connect(lambda t: self._set("name", t.strip()))
+        self.code.textEdited.connect(lambda t: self._set("code", t.strip()))
+        self.cond.textEdited.connect(lambda t: self._set("cond", t))
+        for edit in (self.state_actions, self.output_actions):
+            edit.textChanged.connect(lambda e=edit: self._set("actions", e.toPlainText()))
+        self.reset.clicked.connect(self._set_reset)
+        self.true_side.activated.connect(lambda: self._set_side("true_side", "false_side"))
+        self.false_side.activated.connect(lambda: self._set_side("false_side", "true_side"))
+
+    def _form(self, *rows):
+        page = QWidget()
+        form = QFormLayout(page)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        for label, widget in rows:
+            form.addRow(label, widget)
+        return page
+
+    def show_block(self, block):
+        self.loading, self.block = True, block
+        if block is None:
+            self.setCurrentIndex(0)
+        elif block.kind == STATE:
+            self.setCurrentIndex(1)
+            self.name.setText(block.name)
+            self.code.setText(block.code)
+            self.code.setEnabled(self.window_.chart.encoding == "custom")
+            is_reset = self.window_.chart.reset_state == block.id
+            self.reset.setChecked(is_reset)
+            self.reset.setEnabled(not is_reset)
+            self.state_actions.setPlainText(block.actions)
+        elif block.kind == DECISION:
+            self.setCurrentIndex(2)
+            self.cond.setText(block.cond)
+            choose(self.true_side, block.true_side)
+            choose(self.false_side, block.false_side)
+        else:
+            self.setCurrentIndex(3)
+            self.output_actions.setPlainText(block.actions)
+        self.loading = False
+
+    def focus_editor(self):
+        edit = [None, self.name, self.cond, self.output_actions][self.currentIndex()]
+        if edit:
+            edit.setFocus()
+            edit.selectAll()
+
+    def _set(self, attr, value):
+        if self.loading or self.block is None or getattr(self.block, attr) == value:
+            return
+        setattr(self.block, attr, value)
+        self.window_.scene.refresh_block(self.block.id)
+        self.window_.commit((self.block.id, attr))
+
+    def _set_side(self, attr, other):
+        """Two exits cannot share a side, so picking a taken side swaps them."""
+        new = (self.true_side if attr == "true_side" else self.false_side).currentData()
+        old = getattr(self.block, attr)
+        if new == old:
+            return
+        if getattr(self.block, other) == new:
+            setattr(self.block, other, old)
+        setattr(self.block, attr, new)
+        self.show_block(self.block)
+        self.window_.scene.refresh_block(self.block.id)
+        self.window_.commit()
+
+    def _set_reset(self):
+        self.window_.chart.reset_state = self.block.id
+        self.show_block(self.block)
+        self.window_.scene.update()
+        self.window_.commit()
+
+
+class Table(QTableWidget):
+    def __init__(self, headers):
+        super().__init__(0, len(headers))
+        self.setHorizontalHeaderLabels(headers)
+        self.verticalHeader().hide()
+        self.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+
+    def text(self, row, col):
+        item = self.item(row, col)
+        return item.text().strip() if item else ""
+
+    def put(self, row, col, text):
+        item = QTableWidgetItem(text)
+        item.setFont(mono())
+        self.setItem(row, col, item)
+
+    def put_tick(self, row, col, on):
+        item = QTableWidgetItem()
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                      | Qt.ItemFlag.ItemIsUserCheckable)
+        item.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+        self.setItem(row, col, item)
+
+    def ticked(self, row, col):
+        return self.item(row, col).checkState() == Qt.CheckState.Checked
+
+    def selected_rows(self):
+        return {i.row() for i in self.selectionModel().selectedRows()}
+
+
+def row_of(*widgets):
+    box = QHBoxLayout()
+    for w in widgets:
+        box.addWidget(w)
+    box.addStretch()
+    return box
+
+
+class SignalPanel(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window_, self.loading = window, False
+        self.table = Table(["Name", "Direction", "Width", "Array", "Signed", "Reset / default",
+                            "Other logic"])
+        self.table.horizontalHeaderItem(5).setToolTip(
+            "Reset value of a register, or the value of a combinational output when nothing sets "
+            "it.\nBlank means 0. Enter none for a register without reset, "
+            "or hold for one that keeps its value during reset.")
+        self.table.horizontalHeaderItem(3).setToolTip(
+            "Number of elements for an array, such as [16] or [N]. Blank for a plain signal.")
+        self.table.horizontalHeaderItem(6).setToolTip(
+            "Tick if the code in the Other logic tab drives this signal, not the chart")
+        header = self.table.horizontalHeader()
+        for col in (0, 1, 4, 5, 6):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        add, remove, missing = (QPushButton(t) for t in ("Add", "Remove", "Declare missing"))
+        missing.setToolTip("Add every name the chart uses but that is not declared yet")
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.table)
+        layout.addLayout(row_of(add, remove, missing))
+        self.table.itemChanged.connect(lambda: self.store())
+        add.clicked.connect(self.add)
+        remove.clicked.connect(self.remove)
+        missing.clicked.connect(self.declare_missing)
+
+    def load(self):
+        self.loading = True
+        signals = self.window_.chart.signals
+        for r in range(self.table.rowCount()):
+            self.table.cellWidget(r, 1).hide()      # Qt deletes replaced widgets only later
+        self.table.setRowCount(len(signals))
+        for r, s in enumerate(signals):
+            self.table.put(r, 0, s.name)
+            box = combo({d: d for d in DIRECTIONS})
+            choose(box, s.direction)
+            box.activated.connect(lambda: self.store())
+            self.table.setCellWidget(r, 1, box)
+            self.table.put(r, 2, s.width)
+            self.table.put(r, 3, s.array)
+            self.table.put_tick(r, 4, s.signed)
+            self.table.put(r, 5, s.value)
+            self.table.put_tick(r, 6, s.external)
+        self.loading = False
+
+    def store(self):
+        if self.loading:
+            return
+        t = self.table
+        self.window_.chart.signals = [
+            Signal(t.text(r, 0), t.cellWidget(r, 1).currentData(), t.text(r, 2),
+                   t.ticked(r, 4), t.text(r, 5), t.text(r, 3), t.ticked(r, 6))
+            for r in range(t.rowCount())]
+        self.window_.commit()
+
+    def _unused(self):
+        used = {s.name for s in self.window_.chart.signals}
+        return next(f"sig{n}" for n in range(len(used) + 1) if f"sig{n}" not in used)
+
+    def add(self):
+        self.window_.chart.signals.append(Signal(self._unused()))
+        self.load()
+        self.window_.commit()
+        self.table.setCurrentCell(self.table.rowCount() - 1, 0)
+        self.table.editItem(self.table.currentItem())
+
+    def remove(self):
+        gone = self.table.selected_rows()
+        signals = self.window_.chart.signals
+        self.window_.chart.signals = [s for r, s in enumerate(signals) if r not in gone]
+        self.load()
+        self.window_.commit()
+
+    def declare_missing(self):
+        self.window_.chart.signals += undeclared(self.window_.chart)
+        self.load()
+        self.window_.commit()
+
+
+class ModulePanel(QWidget):
+    def __init__(self, window):
+        super().__init__()
+        self.window_, self.loading = window, False
+        self.fields = {k: QLineEdit(font=mono()) 
+                       for k in ("module", "clock", "reset", "state_var")}
+        self.reset_style = combo(RESET_NAMES)
+        self.encoding = combo({e: ENCODING_NAMES[e] for e in ENCODINGS})
+        self.params = Table(["Parameter", "Default value", "Type", "Local"])
+        self.params.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        add, remove = QPushButton("Add"), QPushButton("Remove")
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        for label, widget in (("Module name", self.fields["module"]), ("Clock", self.fields["clock"]),
+                              ("Reset", self.fields["reset"]), ("Reset type", self.reset_style),
+                              ("State signal", self.fields["state_var"]),
+                              ("State encoding", self.encoding)):
+            form.addRow(label, widget)
+        layout.addLayout(form)
+        layout.addWidget(self.params)
+        layout.addLayout(row_of(add, remove))
+        for key, edit in self.fields.items():
+            edit.textEdited.connect(lambda text, k=key: self._set(k, text.strip()))
+        self.reset_style.activated.connect(
+            lambda: self._set("reset_style", self.reset_style.currentData()))
+        self.encoding.activated.connect(lambda: self._set("encoding", self.encoding.currentData()))
+        self.params.itemChanged.connect(lambda: self.store_params())
+        add.clicked.connect(self.add)
+        remove.clicked.connect(self.remove)
+
+    def load(self):
+        self.loading = True
+        chart = self.window_.chart
+        for key, edit in self.fields.items():
+            edit.setText(getattr(chart, key))
+        choose(self.reset_style, chart.reset_style)
+        choose(self.encoding, chart.encoding)
+        self.params.setRowCount(len(chart.parameters))
+        for r, p in enumerate(chart.parameters):
+            self.params.put(r, 0, p.name)
+            self.params.put(r, 1, p.value)
+            self.params.put(r, 2, p.type)
+            self.params.put_tick(r, 3, p.local)
+        self.loading = False
+
+    def _set(self, key, value):
+        setattr(self.window_.chart, key, value)
+        self.window_.commit(("module", key))
+
+    def store_params(self):
+        if self.loading:
+            return
+        t = self.params
+        self.window_.chart.parameters = [Parameter(t.text(r, 0), t.text(r, 1), t.text(r, 2), t.ticked(r, 3))
+                                         for r in range(t.rowCount())]
+        self.window_.commit()
+
+    def add(self):
+        used = {p.name for p in self.window_.chart.parameters}
+        name = next(f"P{n}" for n in range(len(used) + 1) if f"P{n}" not in used)
+        self.window_.chart.parameters.append(Parameter(name))
+        self.load()
+        self.window_.commit()
+        self.params.setCurrentCell(self.params.rowCount() - 1, 0)
+        self.params.editItem(self.params.currentItem())
+
+    def remove(self):
+        gone = self.params.selected_rows()
+        params = self.window_.chart.parameters
+        self.window_.chart.parameters = [p for r, p in enumerate(params) if r not in gone]
+        self.load()
+        self.window_.commit()
+
+
+class LogicPanel(QWidget):
+    """SystemVerilog that sits in the module beside the state machine."""
+
+    def __init__(self, window):
+        super().__init__()
+        self.window_ = window
+        self.edit = ActionEdit("SystemVerilog copied into the module as it is: instances, assigns, "
+                               "counters, memories. It can read the chart's signals, and the chart "
+                               "can read what it declares.")
+        self.edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        dark = self.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        self.highlighter = Highlighter(self.edit.document(), dark)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.edit)
+        self.edit.textChanged.connect(self.store)
+
+    def load(self):
+        if self.edit.toPlainText() != self.window_.chart.other_logic:
+            self.edit.blockSignals(True)
+            self.edit.setPlainText(self.window_.chart.other_logic)
+            self.edit.blockSignals(False)
+
+    def store(self):
+        # highlighting also reports a change, so compare first
+        if self.window_.chart.other_logic != self.edit.toPlainText():
+            self.window_.chart.other_logic = self.edit.toPlainText()
+            self.window_.commit(("module", "other_logic"))
+
+
+def tool_icon(kind):
+    pix = QPixmap(48, 36)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(INK, 2.5))
+    p.setBrush(FILL[kind])
+    r = QRectF(4, 6, 40, 24)
+    if kind == STATE:
+        p.drawRect(r)
+    elif kind == OUTPUT:
+        p.drawRoundedRect(r, 12, 12)
+    else:
+        p.drawPolygon(QPolygonF([QPointF(24, 3), QPointF(45, 18), QPointF(24, 33), QPointF(3, 18)]))
+    p.end()
+    return QIcon(pix)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, path=None):
+        super().__init__()
+        self.chart, self.path = Chart(), None
+        self.history, self.position, self.last_key, self.last_time = [], 0, None, 0
+        self.code, self.problems = "", []
+
+        self.scene = ChartScene(self.chart)
+        self.view = ChartView(self.scene)
+        self.block_panel = BlockPanel(self)
+        self.signal_panel = SignalPanel(self)
+        self.module_panel = ModulePanel(self)
+        self.logic_panel = LogicPanel(self)
+        self.tabs = QTabWidget()
+        for panel, name in ((self.block_panel, "Block"), (self.signal_panel, "Signals"),
+                            (self.module_panel, "Module"), (self.logic_panel, "Other logic")):
+            self.tabs.addTab(panel, name)
+        self.preview = QPlainTextEdit(readOnly=True, lineWrapMode=QPlainTextEdit.LineWrapMode.NoWrap)
+        self.preview.setFont(mono())
+        dark = self.palette().color(QPalette.ColorRole.Base).lightness() < 128
+        self.highlighter = Highlighter(self.preview.document(), dark)
+        self.problem_list = QListWidget()
+        self.problem_list.itemActivated.connect(self.go_to_problem)
+        self.problem_list.itemClicked.connect(self.go_to_problem)
+
+        left = QSplitter(Qt.Orientation.Vertical)
+        left.addWidget(self.view)
+        left.addWidget(self.problem_list)
+        left.setSizes([680, 110])
+        right = QSplitter(Qt.Orientation.Vertical)
+        right.addWidget(self.tabs)
+        right.addWidget(self.preview)
+        right.setSizes([330, 460])
+        split = QSplitter()
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setSizes([820, 540])
+        split.setStretchFactor(0, 1)
+        self.setCentralWidget(split)
+        self.resize(1360, 840)
+        self.statusBar()
+
+        self.refresh_timer = QTimer(self, singleShot=True, interval=120)
+        self.refresh_timer.timeout.connect(self.refresh_code)
+        self.scene.selectionChanged.connect(self.selection_changed)
+        self.scene.edited.connect(self.commit)
+        self.scene.placed.connect(lambda: self.set_tool(None))
+        self.scene.edit_requested.connect(self.edit_block)
+        self._build_actions()
+        self.set_chart(Chart(), None)
+        if path:
+            self.open_path(path)
+
+    # ---- menus
+    def _action(self, menu, text, slot, shortcut=None):
+        action = QAction(text, self)
+        action.triggered.connect(lambda: slot())
+        if shortcut:
+            action.setShortcut(shortcut)
+        menu.addAction(action)
+        return action
+
+    def _build_actions(self):
+        key = QKeySequence.StandardKey
+        bar = self.menuBar()
+        m = bar.addMenu("File")
+        self._action(m, "New", self.new, key.New)
+        self._action(m, "Open…", self.open, key.Open)
+        examples = m.addMenu("Open Example")
+        for p in sorted(EXAMPLES.glob("*.asm.json")):
+            self._action(examples, p.name.removesuffix(".asm.json"),
+                         lambda p=p: self.open_example(p))
+        m.addSeparator()
+        self._action(m, "Import Verilog…", self.import_rtl, "Ctrl+I")
+        m.addSeparator()
+        self._action(m, "Save", self.save, key.Save)
+        self._action(m, "Save As…", self.save_as, key.SaveAs)
+        m.addSeparator()
+        export = self._action(m, "Export SystemVerilog…", self.export_sv, "Ctrl+E")
+        self._action(m, "Export Picture…", self.export_picture, "Ctrl+Shift+E")
+        m.addSeparator()
+        self._action(m, "Quit", self.close, key.Quit).setMenuRole(QAction.MenuRole.QuitRole)
+
+        m = bar.addMenu("Edit")
+        self.undo_action = self._action(m, "Undo", lambda: self.step_history(-1), key.Undo)
+        self.redo_action = self._action(m, "Redo", lambda: self.step_history(1), key.Redo)
+        m.addSeparator()
+        self._action(m, "Arrange Chart", self.arrange_chart)
+        self._action(m, "Duplicate", self.scene.duplicate_selected, "Ctrl+D")
+        self._action(m, "Delete", self.scene.delete_selected)
+        for k in ("Delete", "Backspace"):       # only while the canvas has the keyboard
+            QShortcut(QKeySequence(k), self.view, self.scene.delete_selected,
+                      context=Qt.ShortcutContext.WidgetShortcut)
+
+        m = bar.addMenu("View")
+        self._action(m, "Zoom In", lambda: self.view.zoom(1.25), key.ZoomIn)
+        self._action(m, "Zoom Out", lambda: self.view.zoom(0.8), key.ZoomOut)
+        self._action(m, "Fit Chart", self.view.fit, "Ctrl+0")
+
+        m = bar.addMenu("Code")
+        copy = self._action(m, "Copy SystemVerilog", self.copy_code, "Ctrl+Shift+C")
+        lint = self._action(m, "Check with Verilator", self.lint, "Ctrl+L")
+
+        tools = self.addToolBar("Tools")
+        tools.setMovable(False)
+        tools.setIconSize(QSize(24, 18))
+        tools.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.tool_group = QActionGroup(self)
+        self.tool_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
+        self.tools = {}
+        for kind, letter in ((STATE, "S"), (DECISION, "D"), (OUTPUT, "C")):
+            action = QAction(tool_icon(kind), KIND_NAMES[kind], self, checkable=True)
+            action.setToolTip(f"Place a {KIND_NAMES[kind].lower()} ({letter})")
+            action.triggered.connect(lambda on, k=kind: self.set_tool(k if on else None))
+            self.tool_group.addAction(action)
+            tools.addAction(action)
+            self.tools[kind] = action
+            QShortcut(QKeySequence(letter), self.view, lambda k=kind: self.set_tool(k),
+                      context=Qt.ShortcutContext.WidgetShortcut)
+        QShortcut(QKeySequence("Escape"), self.view, lambda: self.set_tool(None),
+                  context=Qt.ShortcutContext.WidgetShortcut)
+        for k in ("Return", "Enter"):
+            QShortcut(QKeySequence(k), self.view, self.edit_block,
+                      context=Qt.ShortcutContext.WidgetShortcut)
+        tools.addSeparator()
+        for action in (copy, export, lint):
+            tools.addAction(action)
+
+    def set_tool(self, kind):
+        self.scene.tool = kind
+        for k, action in self.tools.items():
+            action.setChecked(k == kind)
+        if kind:
+            self.view.setDragMode(ChartView.DragMode.NoDrag)
+            self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
+            self.view.setFocus()
+            self.statusBar().showMessage(f"Click to place a {KIND_NAMES[kind].lower()}; Esc cancels")
+        else:
+            self.view.setDragMode(ChartView.DragMode.RubberBandDrag)
+            self.view.viewport().unsetCursor()
+            self.statusBar().clearMessage()
+
+    # ---- chart, undo, refresh
+    def set_chart(self, chart, path):
+        self.path = path
+        self.history, self.position, self.last_key = [chart.to_json()], 0, None
+        self.saved = self.history[0]
+        self.show_chart(chart)
+        self.view.fit()
+
+    def show_chart(self, chart, selected=()):
+        self.set_tool(None)
+        self.chart = chart
+        self.scene.load(chart, selected)
+        self.signal_panel.load()
+        self.module_panel.load()
+        self.logic_panel.load()
+        self.selection_changed()
+        self.refresh_code()
+        self.update_title()
+
+    def commit(self, key=None):
+        """Record an edit. Quick successive edits with the same key undo as one."""
+        snapshot = self.chart.to_json()
+        if snapshot == self.history[self.position]:
+            return
+        now = time.monotonic()
+        del self.history[self.position + 1:]
+        if key and key == self.last_key and now - self.last_time < 1.5:
+            self.history[self.position] = snapshot
+        else:
+            self.history.append(snapshot)
+            self.position += 1
+        self.last_key, self.last_time = key, now
+        self.update_title()
+        self.refresh_timer.start()
+
+    def step_history(self, step):
+        if 0 <= self.position + step < len(self.history):
+            self.position += step
+            self.last_key = None
+            keep = [b.id for b in self.scene.selected_blocks()]
+            self.show_chart(Chart.from_json(self.history[self.position]), keep)
+
+    def is_modified(self):
+        return self.history[self.position] != self.saved
+
+    def update_title(self):
+        name = self.path.name if self.path else "Untitled"
+        self.setWindowTitle(f"{name}[*] - asm2rtl")
+        self.setWindowModified(self.is_modified())
+        self.undo_action.setEnabled(self.position > 0)
+        self.redo_action.setEnabled(self.position < len(self.history) - 1)
+
+    def selection_changed(self):
+        blocks = self.scene.selected_blocks()
+        block = blocks[0] if len(blocks) == 1 else None
+        if block is not self.block_panel.block or block is None:
+            self.block_panel.show_block(block)
+        if block:
+            self.tabs.setCurrentWidget(self.block_panel)
+
+    def edit_block(self):
+        if self.scene.selected_blocks():
+            self.tabs.setCurrentWidget(self.block_panel)
+            self.block_panel.focus_editor()
+
+    def refresh_code(self):
+        self.refresh_timer.stop()
+        self.problems = validate(self.chart) if self.chart.blocks else []
+        errors = [p for p in self.problems if p.severity == "error"]
+        self.code = ""
+        if not self.chart.blocks:
+            text = "// The SystemVerilog appears here as you draw."
+        elif errors:
+            count = "1 error" if len(errors) == 1 else f"{len(errors)} errors"
+            text = f"// Fix {count} to see the SystemVerilog.\n" + "".join(
+                f"//   {p.message}\n" for p in errors)
+        else:
+            try:
+                text = self.code = generate(self.chart)
+            except ValueError as err:
+                text = f"// {err}"
+        if text != self.preview.toPlainText():
+            bar = self.preview.verticalScrollBar()
+            at = bar.value()
+            self.preview.setPlainText(text)
+            bar.setValue(at)
+        self.scene.show_problems(self.problems)
+        self.problem_list.clear()
+        for p in self.problems:
+            item = QListWidgetItem(f"{p.severity.capitalize()}: {p.message}")
+            item.setForeground(BAD if p.severity == "error" else OPEN)
+            item.setData(Qt.ItemDataRole.UserRole, p.block)
+            self.problem_list.addItem(item)
+        if not self.problems:
+            self.problem_list.addItem("No problems")
+
+    def go_to_problem(self, item):
+        bid = item.data(Qt.ItemDataRole.UserRole)
+        if bid in self.scene.blocks:
+            self.scene.clearSelection()
+            self.scene.blocks[bid].setSelected(True)
+            self.view.centerOn(self.scene.blocks[bid])
+
+    # ---- files
+    def confirm_discard(self):
+        if not self.is_modified():
+            return True
+        button = QMessageBox.StandardButton
+        answer = QMessageBox.question(self, "Unsaved changes", "Save your changes to this chart?",
+                                      button.Save | button.Discard | button.Cancel)
+        return self.save() if answer == button.Save else answer == button.Discard
+
+    def new(self):
+        if self.confirm_discard():
+            self.set_chart(Chart(), None)
+
+    def open(self):
+        if self.confirm_discard():
+            name, _ = QFileDialog.getOpenFileName(self, "Open chart", self._folder(), FILTER)
+            if name:
+                self.open_path(name)
+
+    def open_example(self, path):
+        if self.confirm_discard():
+            self.open_path(path)
+            self.path = None            # so Save does not overwrite the example
+            self.update_title()
+
+    def import_rtl(self):
+        if self.confirm_discard():
+            names, _ = QFileDialog.getOpenFileNames(
+                self, "Import Verilog (select packages too)", self._folder(), RTL_FILTER)
+            if names:
+                self.import_paths(names)
+
+    def import_paths(self, paths, module=None):
+        """Convert a state machine from RTL and show it as a new, unsaved chart."""
+        try:
+            from rtl2asm import convert_module
+            from rtl_read import load
+        except ImportError:
+            QMessageBox.warning(self, "Cannot import", "Importing needs the pyslang package:\n"
+                                "pip install pyslang")
+            return
+        try:
+            found, names = load(paths, module)
+            if module is None and len(names) > 1:
+                module, ok = QInputDialog.getItem(self, "Import Verilog", "Module to convert:", names,
+                                                  names.index(found.name), False)
+                if not ok:
+                    return
+                found, _ = load(paths, module)
+            chart, notes = convert_module(found)
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Cannot import", str(err))
+            return
+        self.set_chart(chart, None)
+        self.saved = None               # it exists nowhere yet, so closing should ask
+        self.update_title()
+        if notes:
+            QMessageBox.information(self, "Imported with notes", "\n\n".join(notes))
+
+    def arrange_chart(self):
+        if self.chart.blocks:
+            arrange(self.chart)
+            self.scene.load(self.chart)
+            self.selection_changed()
+            self.commit()
+            self.view.fit()
+
+    def open_path(self, path):
+        if Path(path).suffix in (".sv", ".v"):
+            self.import_paths([path])
+            return
+        try:
+            chart = Chart.from_json(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Cannot open chart", f"{Path(path).name}: {err}")
+            return
+        self.set_chart(chart, Path(path))
+
+    def _folder(self):
+        return str(self.path.parent if self.path else Path.home())
+
+    def save(self):
+        return self._write_chart(self.path) if self.path else self.save_as()
+
+    def save_as(self):
+        start = self.path or Path(self._folder()) / f"{self.chart.module}.asm.json"
+        name, _ = QFileDialog.getSaveFileName(self, "Save chart", str(start), FILTER)
+        return bool(name) and self._write_chart(Path(name))
+
+    def _write_chart(self, path):
+        if not self._write(path, self.chart.to_json() + "\n"):
+            return False
+        self.path, self.saved = path, self.history[self.position]
+        self.last_key = None
+        self.update_title()
+        return True
+
+    def _write(self, path, text):
+        try:
+            Path(path).write_text(text, encoding="utf-8")
+        except OSError as err:
+            QMessageBox.warning(self, "Cannot save", str(err))
+            return False
+        self.statusBar().showMessage(f"Saved {path}", 5000)
+        return True
+
+    # ---- code
+    def current_code(self):
+        self.refresh_code()
+        if not self.code:
+            self.statusBar().showMessage("Fix the errors listed below the chart first", 5000)
+        return self.code
+
+    def copy_code(self):
+        if code := self.current_code():
+            QApplication.clipboard().setText(code)
+            self.statusBar().showMessage("SystemVerilog copied", 3000)
+
+    def export_sv(self):
+        if code := self.current_code():
+            start = Path(self._folder()) / f"{self.chart.module}.sv"
+            name, _ = QFileDialog.getSaveFileName(self, "Export SystemVerilog", str(start),
+                                                  "SystemVerilog (*.sv)")
+            if name:
+                self._write(name, code)
+
+    def lint(self):
+        code = self.current_code()
+        if not code:
+            return
+        tool = shutil.which("verilator") or shutil.which("verilator", path="/opt/homebrew/bin:/usr/local/bin")
+        if not tool:
+            QMessageBox.information(self, "Verilator not found",
+                                    "Install Verilator to check the code, for example with "
+                                    "'brew install verilator'.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            with tempfile.TemporaryDirectory() as folder:
+                file = f"{self.chart.module}.sv"
+                (Path(folder) / file).write_text(code, encoding="utf-8")
+                run = subprocess.run([tool, "--lint-only", "-Wall", file], cwd=folder,
+                                     capture_output=True, text=True, timeout=60)
+            output = run.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired) as err:
+            output = str(err)
+        finally:
+            QApplication.restoreOverrideCursor()
+        box = QMessageBox(self)
+        box.setWindowTitle("Verilator")
+        if output:
+            found = len(re.findall(r"^%(?:Warning-|Error(?!: Exiting))", output, re.M))
+            box.setText(f"Verilator reported {found} issue{'s' * (found != 1)}." if found
+                        else "Verilator could not finish.")
+            box.setDetailedText(output)
+        else:
+            box.setText("Verilator found no problems.")
+        box.exec()
+
+    # ---- picture
+    def export_picture(self):
+        if not self.chart.blocks:
+            return
+        start = Path(self._folder()) / f"{self.chart.module}.png"
+        name, _ = QFileDialog.getSaveFileName(self, "Export picture", str(start),
+                                              "PNG image (*.png);;SVG drawing (*.svg)")
+        if name and not self.write_picture(name):
+            QMessageBox.warning(self, "Cannot save", f"Could not write {name}")
+
+    def write_picture(self, name):
+        rect = self.scene.chart_rect().adjusted(-20, -20, 20, 20)
+        selected = self.scene.selectedItems()
+        problems, self.scene.exporting = self.problems, True
+        self.scene.clearSelection()
+        self.scene.show_problems([])
+        svg = name.lower().endswith(".svg")
+        if svg:
+            target = QSvgGenerator()
+            target.setFileName(name)
+            target.setSize(rect.size().toSize())
+            target.setViewBox(QRectF(0, 0, rect.width(), rect.height()))
+        else:
+            target = QImage((rect.size() * 2).toSize(), QImage.Format.Format_RGB32)
+        painter = QPainter()
+        ok = painter.begin(target)
+        if ok:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            self.scene.render(painter, source=rect)
+            painter.end()
+            ok = svg or target.save(name)
+        self.scene.exporting = False
+        for item in selected:
+            item.setSelected(True)
+        self.scene.show_problems(problems)
+        return ok
+
+    def closeEvent(self, event):
+        if self.confirm_discard():
+            self.refresh_timer.stop()
+            self.scene.shut_down()
+            event.accept()
+        else:
+            event.ignore()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("asm2rtl")
+    window = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)
+    window.show()
+    window.view.fit()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
