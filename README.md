@@ -39,8 +39,13 @@ controller becomes a chart. You need `spi_slave.sv` from that repository to simu
 - S, D or C, then click: place a state, decision or conditional output.
 - Drag from the dot on a block to another block: draw an arrow. Drop on empty space to create a block there.
 - Double-click or Return: edit the selected block. Delete removes the selection.
-- Zoom: pinch, Cmd+scroll, Cmd+plus and Cmd+minus, or the buttons at the right of the toolbar. Cmd+0 fits the chart, Cmd+1 is actual size.
+- Zoom: pinch, Cmd+scroll, Cmd+plus and Cmd+minus, or the buttons at the right of the toolbar. Cmd+0 fits the chart, and it stays fitted when the window is resized until you zoom or pan. Cmd+1 is actual size.
 - Pan: two-finger scroll, hold space and drag, drag with the middle button, or the Pan tool (H).
+- View > Page View (Cmd+Shift+P) splits a large chart into pages. An arrow that leaves a page ends in a
+  tag such as `<E_IDLE  p1`, and a tag with the same name and the page it came from marks where it arrives.
+  Click a tag to follow it; the arrows at the edges, Page Up and Page Down turn pages. You can edit text and draw arrows here,
+  but add and move blocks with Page View off. Pages take the shape of the window, so page numbers can
+  change when it is resized. File > Export Picture can save every page as a PDF, on letter paper.
 - Edit > Arrange Chart lays the chart out again.
 
 ## Actions, one per line

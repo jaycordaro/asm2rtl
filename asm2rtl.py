@@ -13,14 +13,15 @@ import tempfile
 import time
 from pathlib import Path
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
-from PyQt6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage, QKeySequence, QPainter,
+from PyQt6.QtCore import QMarginsF, QPointF, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import (QAction, QActionGroup, QColor, QIcon, QImage, QKeySequence, QPageLayout,
+                         QPageSize, QPainter, QPdfWriter,
                          QPalette, QPen, QPixmap, QPolygonF, QShortcut, QSyntaxHighlighter,
                          QTextCharFormat)
 from PyQt6.QtSvg import QSvgGenerator
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
                              QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
-                             QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+                             QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
                              QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
                              QToolButton, QVBoxLayout, QWidget)
 
@@ -28,6 +29,7 @@ from asm_model import (DECISION, DIRECTIONS, ENCODINGS, KEYWORDS, OUTPUT, STATE,
                        Signal, undeclared, validate)
 from canvas import BAD, FILL, INK, KIND_NAMES, OPEN, ChartScene, ChartView, mono
 from layout import arrange
+from pages import PAPER, shaped
 from sv_gen import generate
 
 EXAMPLES = Path(__file__).resolve().parent / "examples"
@@ -473,6 +475,15 @@ class MainWindow(QMainWindow):
         self.scene.placed.connect(lambda: self.set_tool(None))
         self.scene.edit_requested.connect(self.edit_block)
         self._build_actions()
+        self.shape_timer = QTimer(self, singleShot=True, interval=150)
+        self.shape_timer.timeout.connect(self.reshape_pages)
+        self.view.resized.connect(self.shape_timer.start)
+        self.view.turn.connect(self.turn_page)
+        self.scene.moved.connect(self.follow_block)
+        self.scene.tag_clicked.connect(self.follow_tag)
+        self.view.zoomed.connect(lambda _: self.update_page_tools())
+        for bar in (self.view.horizontalScrollBar(), self.view.verticalScrollBar()):
+            bar.valueChanged.connect(lambda _: self.update_page_tools())
         self.set_chart(Chart(), None)
         if path:
             self.open_path(path)
@@ -511,7 +522,7 @@ class MainWindow(QMainWindow):
         self.undo_action = self._action(m, "Undo", lambda: self.step_history(-1), key.Undo)
         self.redo_action = self._action(m, "Redo", lambda: self.step_history(1), key.Redo)
         m.addSeparator()
-        self._action(m, "Arrange Chart", self.arrange_chart)
+        self.arrange_action = self._action(m, "Arrange Chart", self.arrange_chart)
         self._action(m, "Duplicate", self.scene.duplicate_selected, "Ctrl+D")
         self._action(m, "Delete", self.scene.delete_selected)
         for k in ("Delete", "Backspace"):       # only while the canvas has the keyboard
@@ -523,7 +534,16 @@ class MainWindow(QMainWindow):
         zoom_in.setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+=")])
         zoom_out = self._action(m, "Zoom Out", lambda: self.view.zoom(0.8), "Ctrl+-")
         self._action(m, "Actual Size", self.view.actual_size, "Ctrl+1")
-        fit = self._action(m, "Fit Chart", self.view.fit, "Ctrl+0")
+        fit = self._action(m, "Fit", self.fit, "Ctrl+0")
+        m.addSeparator()
+        self.page_action = QAction("Page View", self, checkable=True, shortcut="Ctrl+Shift+P")
+        self.page_action.toggled.connect(self.set_page_view)
+        m.addAction(self.page_action)
+        before = self._action(m, "Previous Page", lambda: self.turn_page(-1), "Ctrl+[")
+        after = self._action(m, "Next Page", lambda: self.turn_page(1), "Ctrl+]")
+        for k, step in (("PgUp", -1), ("PgDown", 1)):
+            QShortcut(QKeySequence(k), self.view, lambda step=step: self.turn_page(step),
+                      context=Qt.ShortcutContext.WidgetShortcut)
 
         m = bar.addMenu("Code")
         copy = self._action(m, "Copy SystemVerilog", self.copy_code, "Ctrl+Shift+C")
@@ -563,10 +583,17 @@ class MainWindow(QMainWindow):
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         tools.addWidget(spacer)
-        tools.addAction(self.pan_action)
         zoom_out.setIconText("\u2212")
         zoom_in.setIconText("+")
-        fit.setIconText("Fit")
+        before.setIconText("\u2039")
+        after.setIconText("\u203a")
+        self.page_label = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        self.page_label.setMinimumWidth(96)
+        self.page_tools = [before, tools.addWidget(self.page_label), after]
+        tools.insertAction(self.page_tools[1], before)
+        tools.addAction(after)
+        tools.addSeparator()
+        tools.addAction(self.pan_action)
         self.zoom_button = QToolButton(text="100%", toolTip="Actual size")
         self.zoom_button.setMinimumWidth(56)
         self.zoom_button.clicked.connect(self.view.actual_size)
@@ -577,6 +604,9 @@ class MainWindow(QMainWindow):
         tools.addAction(fit)
 
     def set_tool(self, kind):
+        if kind in self.tools and self.scene.paged:
+            self.statusBar().showMessage("Turn off Page View to add blocks", 5000)
+            return
         hand = kind == "pan"
         self.pan_action.setChecked(hand)
         kind = None if hand else kind
@@ -596,13 +626,97 @@ class MainWindow(QMainWindow):
                 self.statusBar().clearMessage()
         self.view.set_hand(hand)
 
+    # ---- page view
+    def set_page_view(self, on):
+        self.set_tool(None)
+        self.scene.set_sheet(self.window_shape())
+        self.scene.set_paged(on)
+        for action in (*self.tools.values(), self.arrange_action):
+            action.setEnabled(not on)
+        self.selection_changed()
+        self.scene.show_problems(self.problems)
+        chosen = self.scene.selected_blocks()
+        if on and not chosen:
+            self.show_page(0)
+        else:
+            self.fit(chosen[0] if chosen else None)
+
+    def window_shape(self):
+        area = self.view.viewport()
+        return shaped(area.width() / max(area.height(), 1))
+
+    def reshape_pages(self, force=False):
+        """Lay the pages out again to fill the window, unless the user has zoomed in on something."""
+        sheet = self.window_shape()
+        if self.scene.pages and sheet != self.scene.sheet and (force or self.view.fitted):
+            whole = self.view.fitted and self.view.fitted_rect is None
+            first = next(iter(self.scene.pages[self.page].blocks), None)
+            self.scene.set_sheet(sheet)
+            self.view.fit() if whole else self.fit(self.chart.blocks.get(first))
+
+    def fit(self, block=None):
+        """Show the whole chart or, in the page view, the current page or the one with a block."""
+        if not self.scene.pages:
+            self.view.fit()
+        else:
+            if block is None and self.window_shape() != self.scene.sheet:
+                self.reshape_pages(force=True)
+            n = self.page if block is None \
+                else next(i for i, p in enumerate(self.scene.pages) if block.id in p.blocks)
+            self.show_page(n)
+
+    @property
+    def page(self):
+        return self.scene.page_at(self.view.mapToScene(self.view.viewport().rect().center()))
+
+    def show_page(self, n):
+        self.view.fit(self.scene.page_rect(min(max(n, 0), len(self.scene.pages) - 1)))
+        self.update_page_tools()
+
+    def turn_page(self, step):
+        if self.scene.pages:
+            self.show_page(self.page + step)
+
+    def update_page_tools(self):
+        pages = len(self.scene.pages)
+        n = self.page if pages else 0
+        self.page_label.setText(f"Page {n + 1} of {pages}")
+        for action in self.page_tools:
+            action.setVisible(self.scene.paged)
+        self.page_tools[0].setEnabled(n > 0)
+        self.page_tools[2].setEnabled(n < pages - 1)
+        self.view.show_edge_arrows(n > 0, n < pages - 1)
+
+    def follow_block(self, shift):
+        """Keep the block being edited in sight when the pages are laid out again."""
+        scale = self.view.transform().m11()
+        self.view.pan(-shift.x() * scale, -shift.y() * scale)
+        self.update_page_tools()
+
+    def follow_tag(self, tag, screen_pos):
+        block = tag.others[0]
+        if len(tag.others) > 1:
+            menu = QMenu()
+            for bid in tag.others:
+                b = self.chart.blocks[bid]
+                text = (b.name or b.cond or b.actions.partition("\n")[0]).strip() or "unnamed"
+                page = next(i for i, p in enumerate(self.scene.pages) if bid in p.blocks)
+                menu.addAction(f"Page {page + 1}: {text}".replace("&", "&&")).setData(bid)
+            choice = menu.exec(screen_pos)
+            if choice is None:
+                return
+            block = choice.data()
+        self.scene.clearSelection()
+        self.scene.blocks[block].setSelected(True)
+        self.fit(self.chart.blocks[block])
+
     # ---- chart, undo, refresh
     def set_chart(self, chart, path):
         self.path = path
         self.history, self.position, self.last_key = [chart.to_json()], 0, None
         self.saved = self.history[0]
         self.show_chart(chart)
-        self.view.fit()
+        self.show_page(0) if self.scene.pages else self.view.fit()
 
     def show_chart(self, chart, selected=()):
         self.set_tool(None)
@@ -614,6 +728,7 @@ class MainWindow(QMainWindow):
         self.selection_changed()
         self.refresh_code()
         self.update_title()
+        self.update_page_tools()
 
     def commit(self, key=None):
         """Record an edit. Quick successive edits with the same key undo as one."""
@@ -699,6 +814,7 @@ class MainWindow(QMainWindow):
             self.scene.blocks[bid].setSelected(True)
             if self.view.transform().m11() < 0.6:       # too small to read
                 self.view.actual_size()
+            self.view.fitted = False
             self.view.centerOn(self.scene.blocks[bid])
 
     # ---- files
@@ -865,19 +981,33 @@ class MainWindow(QMainWindow):
         if not self.chart.blocks:
             return
         start = Path(self._folder()) / f"{self.chart.module}.png"
-        name, _ = QFileDialog.getSaveFileName(self, "Export picture", str(start),
-                                              "PNG image (*.png);;SVG drawing (*.svg)")
+        kinds = "PNG image (*.png);;SVG drawing (*.svg)"
+        if self.scene.pages:            # PNG and SVG show the current page, PDF has them all
+            start, kinds = start.with_suffix(".pdf"), f"PDF with every page (*.pdf);;{kinds}"
+        name, _ = QFileDialog.getSaveFileName(self, "Export picture", str(start), kinds)
         if name and not self.write_picture(name):
             QMessageBox.warning(self, "Cannot save", f"Could not write {name}")
 
     def write_picture(self, name):
-        rect = self.scene.chart_rect().adjusted(-20, -20, 20, 20)
+        pdf = name.lower().endswith(".pdf")
+        sheet, where = self.scene.sheet, self.view.save_place()
+        if pdf:
+            self.scene.set_sheet(PAPER)         # on screen, pages have the shape of the window
+        rects = [self.scene.chart_rect().adjusted(-20, -20, 20, 20)]
+        if self.scene.pages:
+            rects = [self.scene.page_rect(n) for n in range(len(self.scene.pages))]
+            rects = rects if pdf else [rects[self.page]]
+        rect = rects[0]
         selected = self.scene.selectedItems()
         problems, self.scene.exporting = self.problems, True
         self.scene.clearSelection()
         self.scene.show_problems([])
         svg = name.lower().endswith(".svg")
-        if svg:
+        if pdf:
+            target = QPdfWriter(name)
+            target.setPageLayout(QPageLayout(QPageSize(QPageSize.PageSizeId.Letter),
+                                             QPageLayout.Orientation.Landscape, QMarginsF()))
+        elif svg:
             target = QSvgGenerator()
             target.setFileName(name)
             target.setSize(rect.size().toSize())
@@ -888,10 +1018,15 @@ class MainWindow(QMainWindow):
         ok = painter.begin(target)
         if ok:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            self.scene.render(painter, source=rect)
+            for n, rect in enumerate(rects):
+                if n:
+                    target.newPage()
+                self.scene.render(painter, source=rect)
             painter.end()
-            ok = svg or target.save(name)
+            ok = pdf or svg or target.save(name)
         self.scene.exporting = False
+        self.scene.set_sheet(sheet)
+        self.view.restore_place(where)
         for item in selected:
             item.setSelected(True)
         self.scene.show_problems(problems)
@@ -900,6 +1035,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.confirm_discard():
             self.refresh_timer.stop()
+            self.shape_timer.stop()
             self.scene.shut_down()
             event.accept()
         else:
@@ -926,7 +1062,7 @@ def main():
     app.setApplicationName("asm2rtl")
     window = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)
     window.show()
-    window.view.fit()
+    window.fit()
     sys.exit(app.exec())
 
 

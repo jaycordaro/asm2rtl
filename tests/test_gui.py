@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import QApplication, QMenu  # noqa: E402
 
 from asm_model import DECISION, OUTPUT, STATE, Chart, Signal  # noqa: E402
 from asm2rtl import MainWindow  # noqa: E402
+from pages import paginate  # noqa: E402
 
 LEFT = Qt.MouseButton.LeftButton
 
@@ -262,3 +263,164 @@ def test_pan_moves_the_view_and_not_the_blocks(win, how):
     assert not view.hand and not view.space and view.grabbed is None
     drag(win, end, end + QPoint(60, 0))             # ordinary dragging is back
     assert block.x > place_before[0]
+
+
+def big_chart(states=6, steps=25):
+    """Long states whose decisions leave for other states and rejoin further down."""
+    chart = Chart(signals=[Signal("go"), Signal("busy", "output")])
+    tops = [chart.add_block(STATE, name=f"ST{i}", y=200 * i) for i in range(states)]
+    for i, top in enumerate(tops):
+        last = (top.id, "out")
+        for n in range(steps):
+            d, o = chart.add_block(DECISION, cond="go"), chart.add_block(OUTPUT, actions="busy")
+            chart.connect(*last, d.id)
+            chart.connect(d.id, "true", o.id)
+            if n % 3:
+                chart.connect(d.id, "false", tops[(i + n) % states].id)
+                last = (o.id, "out")
+            else:
+                join = chart.add_block(OUTPUT, actions="busy")
+                chart.connect(o.id, "out", join.id)
+                chart.connect(d.id, "false", join.id)
+                last = (join.id, "out")
+        chart.connect(*last, tops[(i + 1) % states].id)
+    return chart
+
+
+def test_page_view(win, tmp_path):
+    chart = big_chart()
+    win.set_chart(chart, None)
+    before, code = chart.to_json(), win.code
+    win.page_action.trigger()
+    scene, pages = win.scene, win.scene.pages
+    assert len(pages) > 3 and win.page == 0
+    assert sorted(b for p in pages for b in p.blocks) == sorted(chart.blocks)
+    where = {b: n for n, p in enumerate(pages) for b in p.blocks}
+    boxes = []
+    for n, page in enumerate(pages):
+        l, t, r, b = page.rect
+        here = [scene.blocks[i].scene_rect() for i in page.blocks]
+        here += [tag.rect for tag in [*page.entries, *page.exits.values()]]
+        for i, (x0, y0, x1, y1) in enumerate(here):
+            assert l < x0 and t < y0 and x1 < r and y1 < b
+            assert not any(x0 < c and a < x1 and y0 < d and e < y1 for a, e, c, d in here[:i])
+        boxes += here
+    # every arrow that changes page has a tag at each end with the same name
+    crossing = [e for e in chart.edges if where[e.src] != where[e.dst]]
+    assert crossing and sum(len(p.exits) for p in pages) == len(crossing)
+    names = []
+    for e in crossing:
+        out = pages[where[e.src]].exits[e.src, e.port]
+        back = next(t for t in pages[where[e.dst]].entries if t.block == e.dst)
+        assert out.text == f"{back.text.split()[0]}  p{where[e.dst] + 1}" and e.src in back.others
+        names.append((back.text.split()[0], e.dst))
+    assert len({n for n, _ in names}) == len({d for _, d in set(names)})
+
+    win.turn_page(1)
+    assert win.page == 1 and win.page_label.text() == f"Page 2 of {len(pages)}"
+    e = next(e for e in crossing if where[e.dst] != 1)
+    win.show_page(where[e.src])
+    tag = pages[where[e.src]].exits[e.src, e.port]
+    QTest.mouseClick(win.view.viewport(), LEFT, pos=at(win, sum(tag.rect[::2]) / 2, tag.point[1]))
+    assert win.page == where[e.dst] and [b.id for b in scene.selected_blocks()] == [e.dst]
+
+    pdf = tmp_path / "chart.pdf"
+    assert win.write_picture(str(pdf))
+    paper, _ = paginate(chart, {i: (b.rect.width(), b.rect.height()) for i, b in scene.blocks.items()})
+    assert pdf.read_bytes().count(b"/Type /Page\n") == len(paper)
+    assert scene.sheet == win.window_shape() and len(scene.pages) == len(pages)
+    assert win.write_picture(str(tmp_path / "page.png"))
+
+    win.page_action.trigger()                   # looking at pages changed nothing
+    assert not scene.pages and chart.to_json() == before and win.current_code() == code
+    b = next(iter(chart.blocks.values()))
+    assert scene.blocks[b.id].pos() == QPointF(b.x, b.y)
+
+
+def test_editing_in_page_view(win):
+    win.set_chart(big_chart(), None)
+    places = {b.id: (b.x, b.y) for b in win.chart.blocks.values()}
+    win.page_action.trigger()
+    block = win.chart.blocks[win.scene.pages[2].blocks[0]]
+    win.fit(block)
+    item = win.scene.blocks[block.id]
+    item.setSelected(True)
+    spot = win.view.mapFromScene(item.pos())
+    block.actions = block.cond = "go " + "|| go " * 12
+    win.scene.refresh_block(block.id)
+    win.scene.route()
+    assert (win.view.mapFromScene(item.pos()) - spot).manhattanLength() <= 4
+    drag(win, at(win, item.x(), item.y() + 20), at(win, item.x() + 90, item.y() + 90))
+    QTest.keyClick(win.view, "S")               # blocks are neither moved nor added here
+    assert win.scene.tool is None
+    edge = next(e for e in win.chart.edges if e.src == block.id)
+    win.scene.clearSelection()
+    win.scene.arrows[edge.src, edge.port].setSelected(True)
+    win.scene.delete_selected()
+    assert win.chart.target(edge.src, edge.port) is None
+    win.step_history(-1)
+    assert win.scene.pages and win.chart.target(edge.src, edge.port) == edge.dst
+    assert {b.id: (b.x, b.y) for b in win.chart.blocks.values()} == places
+
+
+def test_page_view_of_small_and_empty_charts(win):
+    win.page_action.trigger()                   # empty chart
+    win.turn_page(1)
+    win.open_path(ROOT / "examples" / "gcd.asm.json")
+    assert len(win.scene.pages) == 1 and not win.scene.pages[0].exits
+    win.set_chart(Chart(), None)
+    win.page_action.trigger()
+    assert win.tools[STATE].isEnabled()
+
+
+def test_resizing_refits_until_zoomed(win):
+    view = win.view
+
+    def scale_at(w, h):
+        win.resize(w, h)
+        QApplication.processEvents()
+        return view.transform().m11()
+
+    def fills(rect):
+        shown = view.mapToScene(view.viewport().rect()).boundingRect()
+        return shown.contains(rect) and max(rect.width() / shown.width(),
+                                            rect.height() / shown.height()) > 0.85
+    win.set_chart(big_chart(), None)
+    small = scale_at(1000, 700)
+    assert fills(win.scene.chart_rect())
+    assert scale_at(1700, 1100) > small and fills(win.scene.chart_rect())
+
+    win.page_action.trigger()
+    win.turn_page(1)
+    for size in ((1000, 700), (1700, 1100), (1900, 800), (1900, 760), (1100, 900)):
+        first = win.scene.pages[win.page].blocks[0]
+        scale_at(*size)
+        QTest.qWait(250)                        # pages are laid out again once resizing stops
+        shown, page = view.mapToScene(view.viewport().rect()).boundingRect(), win.page
+        rect = win.scene.page_rect(page)
+        assert first in win.scene.pages[page].blocks and shown.contains(rect)
+        assert min(rect.width() / shown.width(), rect.height() / shown.height()) > 0.85
+    view.zoom(1.5)
+    zoomed = view.transform().m11()
+    sheet = win.scene.sheet
+    assert scale_at(1800, 700) == pytest.approx(zoomed)     # a zoom the user chose is kept
+    QTest.qWait(250)
+    assert win.scene.sheet == sheet and view.transform().m11() == pytest.approx(zoomed)
+    win.fit()
+    assert win.scene.sheet == win.window_shape() and fills(win.scene.page_rect(win.page))
+
+
+def test_edge_arrows_turn_pages(win):
+    back, forward = win.view.edge_arrows
+    win.set_chart(big_chart(), None)
+    assert not back.isVisible() and not forward.isVisible()
+    win.page_action.trigger()
+    assert not back.isVisible() and forward.isVisible()
+    for n in range(1, len(win.scene.pages)):
+        QTest.mouseClick(forward, LEFT)
+        assert win.page == n and back.isVisible()
+    assert not forward.isVisible()
+    QTest.mouseClick(back, LEFT)
+    assert win.page == len(win.scene.pages) - 2 and forward.isVisible()
+    win.page_action.trigger()
+    assert not back.isVisible() and not forward.isVisible()

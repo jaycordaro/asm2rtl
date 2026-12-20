@@ -4,15 +4,18 @@ import math
 from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QPainter, QPainterPath,
                          QPainterPathStroker, QPen, QPolygonF)
-from PyQt6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView, QMenu)
+from PyQt6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView, QMenu,
+                             QToolButton)
 
 from asm_model import DECISION, OUTPUT, STATE, display_lines
-from router import CLEAR, SMALL, route_all
+from pages import PAPER as PAPER_SIZE, paginate
+from router import CLEAR, SMALL, anchor, route_all, simplify
 
 GRID = 10
 PAPER, INK, MUTED = QColor("#fbfbfa"), QColor("#24292f"), QColor("#8a9099")
 ACCENT, BAD, OPEN = QColor("#1f6feb"), QColor("#cf222e"), QColor("#d9730d")
 FILL = {STATE: QColor("#e3edfb"), DECISION: QColor("#fdf1d3"), OUTPUT: QColor("#e0f3e6")}
+DESK, TAG = QColor("#d8dbdf"), QColor("#ece6f7")
 KIND_NAMES = {STATE: "State", DECISION: "Decision", OUTPUT: "Conditional output"}
 
 
@@ -45,6 +48,9 @@ class BlockItem(QGraphicsItem):
         self.ports = {p: PortItem(self, p) for p in block.ports}
         self.refresh()
         self.setPos(block.x, block.y)
+
+    def free(self, on):
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, on)
 
     def refresh(self):
         self.prepareGeometryChange()
@@ -124,7 +130,8 @@ class BlockItem(QGraphicsItem):
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionChange:
             return QPointF(snap(value.x()), snap(value.y()))
-        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged and self.scene():
+        if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged and self.scene() \
+                and not self.scene().paged:
             self.block.x, self.block.y = value.x(), value.y()
             self.scene().route_soon()
         return super().itemChange(change, value)
@@ -240,7 +247,84 @@ def _toward(start, end, distance):
     return QPointF(start.x() + dx * f, start.y() + dy * f)
 
 
+class SheetItem(QGraphicsItem):
+    """The paper of one page, with its title."""
+
+    def __init__(self, page, title):
+        super().__init__()
+        l, t, r, b = page.rect
+        self.rect, self.title = QRectF(l, t, r - l, b - t), title
+        self.setZValue(-1)
+
+    def boundingRect(self):
+        return self.rect.adjusted(-2, -2, 2, 2)
+
+    def shape(self):
+        return QPainterPath()           # clicks go to the chart, not to the paper
+
+    def paint(self, p, option, widget=None):
+        p.setPen(QPen(MUTED, 1.2))
+        p.setBrush(PAPER)
+        p.drawRect(self.rect)
+        p.setPen(INK)
+        p.setFont(mono(14))
+        p.drawText(self.rect.adjusted(20, 0, -20, -14),
+                   Qt.AlignmentFlag.AlignBottom | Qt.AlignmentFlag.AlignLeft, self.title)
+
+
+class TagItem(QGraphicsItem):
+    """A connector: the arrow carries on at the tag with the same name on another page."""
+
+    def __init__(self, tag, incoming):
+        super().__init__()
+        self.tag, self.incoming, self.hover = tag, incoming, False
+        l, t, r, b = tag.rect
+        self.rect = QRectF(l, t, r - l, b - t)
+        self.setZValue(2)
+        self.setAcceptHoverEvents(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Click to go to where this arrow comes from" if incoming
+                        else "Click to follow this arrow")
+
+    def boundingRect(self):
+        return self.rect.adjusted(-2, -2, 2, 2)
+
+    def paint(self, p, option, widget=None):
+        r, tip = self.rect, 12
+        if self.tag.faces == "left":
+            points = [(r.left(), r.center().y()), (r.left() + tip, r.top()), (r.right(), r.top()),
+                      (r.right(), r.bottom()), (r.left() + tip, r.bottom())]
+        else:
+            points = [(r.right(), r.center().y()), (r.right() - tip, r.top()), (r.left(), r.top()),
+                      (r.left(), r.bottom()), (r.right() - tip, r.bottom())]
+        p.setPen(QPen(ACCENT if self.hover else INK, 2.2 if self.hover else 1.3))
+        p.setBrush(TAG)
+        p.drawPolygon(QPolygonF([QPointF(*q) for q in points]))
+        p.setPen(INK)
+        p.setFont(mono())
+        shift = tip / 2 if self.tag.faces == "left" else -tip / 2
+        p.drawText(r.translated(shift, 0), Qt.AlignmentFlag.AlignCenter, self.tag.text)
+
+    def hoverEnterEvent(self, event):
+        self.hover = True
+        self.update()
+
+    def hoverLeaveEvent(self, event):
+        self.hover = False
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+
+    def mouseReleaseEvent(self, event):
+        if self.contains(event.pos()):
+            self.scene().tag_clicked.emit(self.tag, event.screenPos())
+
+
 class ChartScene(QGraphicsScene):
+    moved = pyqtSignal(QPointF)         # the page layout moved the selected block this far
+    tag_clicked = pyqtSignal(object, object)
     edited = pyqtSignal()               # the chart changed and should go on the undo stack
     edit_requested = pyqtSignal()       # a block was double-clicked
     placed = pyqtSignal()               # the pending tool was used
@@ -248,6 +332,8 @@ class ChartScene(QGraphicsScene):
     def __init__(self, chart):
         super().__init__(-10000, -10000, 20000, 20000)
         self.setBackgroundBrush(PAPER)
+        self.paged, self.pages, self.page_items, self.page_key = False, [], [], None
+        self.page_routes, self.sheet = {}, PAPER_SIZE
         self.tool = None
         self.exporting = False
         self.link, self.link_line, self.before_drag = None, None, None
@@ -262,6 +348,7 @@ class ChartScene(QGraphicsScene):
         self.clear()
         self.blockSignals(False)
         self.chart, self.blocks, self.arrows = chart, {}, {}
+        self.page_items, self.page_key = [], None      # clear() deleted the items
         self.routed = {}                # arrow -> (what its route depended on, points)
         self.link = self.link_line = None
         for b in chart.blocks.values():
@@ -273,6 +360,7 @@ class ChartScene(QGraphicsScene):
 
     def _add_item(self, block):
         self.blocks[block.id] = item = BlockItem(block)
+        item.free(not self.paged)
         self.addItem(item)
         return item
 
@@ -293,6 +381,13 @@ class ChartScene(QGraphicsScene):
         for key in added:
             self.arrows[key] = EdgeItem(*key)
             self.addItem(self.arrows[key])
+        for bid, item in self.blocks.items():
+            for name, port in item.ports.items():
+                port.connected = (bid, name) in wanted
+                port.update()
+        if self.paged:
+            self._lay_out_pages(wanted)
+            return
         exits = {b.id: {b.side(p) for p in b.ports} for b in self.chart.blocks.values()}
         links = [(k, k[0], self.chart.blocks[k[0]].side(k[1]), dst) for k, dst in wanted.items()]
         if self.before_drag and not added:      # mid-drag, follow only the arrows that must move
@@ -306,11 +401,86 @@ class ChartScene(QGraphicsScene):
             self.arrows[key].set_points(points)
             self.routed[key] = ends[key], points
         self.routed_rects = rects
+        self._grow()
+
+    def _grow(self):
         self.setSceneRect(self.sceneRect().united(self.chart_rect().adjusted(-2000, -2000, 2000, 2000)))
-        for bid, item in self.blocks.items():
-            for name, port in item.ports.items():
-                port.connected = (bid, name) in wanted
-                port.update()
+
+    # ---- page view
+    def set_paged(self, on):
+        """Show the chart as pages. Blocks keep their own places in the chart meanwhile."""
+        if on != self.paged:
+            self.paged = on
+            self.load(self.chart, [b.id for b in self.selected_blocks()])
+            if not on:
+                self.pages = []
+
+    def set_sheet(self, sheet):
+        if sheet != self.sheet:
+            self.sheet = sheet
+            if self.paged:
+                self.route()
+
+    def _lay_out_pages(self, wanted):
+        sizes = {bid: (i.rect.width(), i.rect.height()) for bid, i in self.blocks.items()}
+        key = (self.sheet, sizes, dict(wanted), self.chart.module, self.chart.reset_state,
+               [(b.name, b.true_side, b.false_side) for b in self.chart.blocks.values()])
+        if key == self.page_key:
+            return
+        chosen = self.selected_blocks()
+        before = self.blocks[chosen[0].id].pos() if chosen and self.page_key else None
+        self.page_key = key
+        for item in self.page_items:
+            self.removeItem(item)
+        self.pages, spots = paginate(self.chart, sizes, self.sheet)
+        for bid, spot in spots.items():
+            self.blocks[bid].setPos(*spot)
+        rects = {bid: item.scene_rect() for bid, item in self.blocks.items()}
+        self.page_items, routes = [], {}        # pages that stay the same keep their arrows
+        for n, page in enumerate(self.pages, 1):
+            here = set(page.blocks)
+            title = f"{self.chart.module}    page {n} of {len(self.pages)}    {', '.join(page.states)}"
+            self.page_items.append(SheetItem(page, title))
+            solid = {bid: rects[bid] for bid in page.blocks}
+            for k, tag in page.exits.items():
+                side, (x, y) = self.chart.blocks[k[0]].side(k[1]), tag.point
+                start = anchor(rects[k[0]], side)
+                self.arrows[k].set_points(simplify([start, (start[0], y), (x, y)]))
+                self.page_items.append(TagItem(tag, False))
+                solid["exit", k] = tag.rect
+            for tag in page.entries:
+                (x, y), (bx, by) = tag.point, anchor(rects[tag.block], "top")
+                line = EdgeItem(None, None)
+                line.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, False)
+                line.set_points([(x, y), (bx, y), (bx, by)])
+                self.page_items += [TagItem(tag, True), line]
+                solid["entry", tag.block] = tag.rect
+            exits = {bid: {self.chart.blocks[bid].side(p) for p in self.chart.blocks[bid].ports}
+                     for bid in page.blocks}
+            links = [(k, k[0], self.chart.blocks[k[0]].side(k[1]), dst)
+                     for k, dst in wanted.items() if k[0] in here and dst in here]
+            key = str((solid, links, sorted((b, sorted(e)) for b, e in exits.items())))
+            routes[key] = self.page_routes.get(key) or route_all(solid, links, exits)
+            for k, points in routes[key].items():
+                self.arrows[k].set_points(points)
+        self.page_routes = routes
+        for item in self.page_items:
+            self.addItem(item)
+        self._grow()
+        if before is not None:
+            self.moved.emit(self.blocks[chosen[0].id].pos() - before)
+
+    def page_rect(self, n):
+        l, t, r, b = self.pages[n].rect
+        return QRectF(l, t, r - l, b - t)
+
+    def page_at(self, pos):
+        """Number (from 0) of the page nearest a point."""
+        def away(n):
+            r = self.page_rect(n)
+            return (max(r.left() - pos.x(), 0, pos.x() - r.right())
+                    + max(r.top() - pos.y(), 0, pos.y() - r.bottom()))
+        return min(range(len(self.pages)), key=away, default=0)
 
     def _still_fits(self, key, ends, rects):
         """Same ends as when it was routed, and no block has moved into its way since."""
@@ -337,7 +507,7 @@ class ChartScene(QGraphicsScene):
 
     def chart_rect(self):
         rect = QRectF()
-        for item in [*self.blocks.values(), *self.arrows.values()]:
+        for item in [*self.blocks.values(), *self.arrows.values(), *self.page_items]:
             rect = rect.united(item.sceneBoundingRect())
         return rect
 
@@ -418,6 +588,8 @@ class ChartScene(QGraphicsScene):
         if target is None:
             if math.hypot(pos.x() - start.x(), pos.y() - start.y()) < 15:
                 return                  # a click, not a drag
+            if self.paged:
+                return                  # pages are laid out automatically; nowhere to put it
             menu = QMenu()
             for kind, name in KIND_NAMES.items():
                 menu.addAction(name).setData(kind)
@@ -458,12 +630,28 @@ class ChartScene(QGraphicsScene):
 
 class ChartView(QGraphicsView):
     zoomed = pyqtSignal(float)
+    resized = pyqtSignal()
+    turn = pyqtSignal(int)              # an arrow at the edge was clicked: -1 or 1
     MIN_ZOOM, MAX_ZOOM = 0.02, 5
 
     def __init__(self, scene):
         super().__init__(scene)
         self.hand = self.space = False      # pan tool chosen, space bar held
         self.grabbed = None                 # last mouse position while panning
+        self.fitted = False                 # showing a fitted chart or page, not zoomed or moved since
+        self.fitted_rect = None             # the page, or None for the whole chart
+        self.edge_arrows = []
+        for step, text, name in ((-1, "\u2039", "Previous page"), (1, "\u203a", "Next page")):
+            button = QToolButton(self, text=text, toolTip=name, visible=False)
+            button.setAccessibleName(name)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(
+                "QToolButton { border: none; border-radius: 6px; color: white; font-size: 30px;"
+                " padding-bottom: 5px; background: rgba(36, 41, 47, 130); }"
+                "QToolButton:hover { background: rgb(31, 111, 235); }")
+            button.clicked.connect(lambda _, step=step: self.turn.emit(step))
+            self.edge_arrows.append(button)
         self.setSceneRect(-200000, -200000, 400000, 400000)     # room to pan at any zoom
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
@@ -472,7 +660,32 @@ class ChartView(QGraphicsView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
+    def save_place(self):
+        return (self.fitted, self.horizontalScrollBar().value(), self.verticalScrollBar().value())
+
+    def restore_place(self, place):
+        self.horizontalScrollBar().setValue(place[1])
+        self.verticalScrollBar().setValue(place[2])
+        self.fitted = place[0]
+
+    def show_edge_arrows(self, before, after):
+        for button, on in zip(self.edge_arrows, (before, after)):
+            button.setVisible(on)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        area = self.viewport().geometry()
+        w, h = 28, min(96, area.height())
+        for button, x in zip(self.edge_arrows, (area.left() + 3, area.right() - w - 2)):
+            button.setGeometry(x, area.center().y() - h // 2, w, h)
+        if self.fitted:
+            self.fit(self.fitted_rect)
+        self.resized.emit()
+
     def drawBackground(self, painter, rect):
+        if self.scene().paged and self.scene().blocks:
+            painter.fillRect(rect, DESK)
+            return
         super().drawBackground(painter, rect)
         step = 2 * GRID
         while step * self.transform().m11() < 12:
@@ -511,20 +724,22 @@ class ChartView(QGraphicsView):
         self.zoom(1 / self.transform().m11())
 
     def pan(self, dx, dy):
+        self.fitted = False
         for bar, d in ((self.horizontalScrollBar(), dx), (self.verticalScrollBar(), dy)):
             bar.setValue(bar.value() - round(d))
 
-    def fit(self):
-        rect = self.scene().chart_rect()
+    def fit(self, rect=None):
+        self.fitted, self.fitted_rect = True, rect
+        rect = rect or self.scene().chart_rect()
         if rect.isNull():
             self.resetTransform()
             self.centerOn(0, 200)
             self.zoomed.emit(1.0)
             return
         self.fitInView(rect.adjusted(-30, -30, 30, 30), Qt.AspectRatioMode.KeepAspectRatio)
-        if self.transform().m11() > 1.2:
+        if self.transform().m11() > 2:
             self.resetTransform()
-            self.scale(1.2, 1.2)
+            self.scale(2, 2)
             self.centerOn(rect.center())
         self.zoomed.emit(self.transform().m11())
 
@@ -538,7 +753,7 @@ class ChartView(QGraphicsView):
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
         elif self.hand or self.space:
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
-        elif self.scene().tool:
+        elif self.scene() and self.scene().tool:
             self.viewport().setCursor(Qt.CursorShape.CrossCursor)
         else:
             self.viewport().unsetCursor()
@@ -575,7 +790,11 @@ class ChartView(QGraphicsView):
 
     def keyPressEvent(self, event):
         if event.key() != Qt.Key.Key_Space:
+            bars = self.horizontalScrollBar(), self.verticalScrollBar()
+            before = [bar.value() for bar in bars]
             super().keyPressEvent(event)
+            if before != [bar.value() for bar in bars]:
+                self.fitted = False
         elif not event.isAutoRepeat():
             self.space = True
             self.show_cursor()
@@ -596,6 +815,7 @@ class ChartView(QGraphicsView):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.zoom(1.0015 ** event.angleDelta().y(), event.position())
         else:
+            self.fitted = False
             super().wheelEvent(event)
 
     def viewportEvent(self, event):
