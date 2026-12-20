@@ -1,7 +1,7 @@
 # asm2rtl and rtl2asm
 
 **asm2rtl** is an editor for algorithmic state machine (ASM) charts that writes SystemVerilog as you
-draw. **rtl2asm** goes the other way: it turns a Verilog or SystemVerilog state machine into a chart.
+draw. **rtl2asm** goes the other way: it turns a Verilog or SystemVerilog state machine into a chart.  This software was mostly vibe coded with Claude.  
 
 ![A GCD machine drawn in asm2rtl](docs/gcd.png)
 
