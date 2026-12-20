@@ -21,6 +21,9 @@ Needs Python 3.12 or later (tested with 3.14 on macOS).
     python asm2rtl.py examples/traffic_light.sv       # open RTL as a chart
     python rtl2asm.py design.sv                       # RTL to <module>.asm.json
     python sv_gen.py chart.asm.json > chart.sv        # chart to RTL without the editor
+    python py2asm.py examples/fir.py                  # Python function to <function>.asm.json
+    python asm2py.py chart.asm.json > model.py        # chart to a clock-accurate Python model
+    python py2dp.py examples/mac.py --chart c.asm.json  # Python class to the chart's data plane
 
 ## Examples
 
@@ -28,6 +31,10 @@ Needs Python 3.12 or later (tested with 3.14 on macOS).
 |---|---|
 | `examples/gcd.asm.json` | chart: greatest common divisor by subtraction |
 | `examples/uart_tx.asm.json` | chart: UART transmitter |
+| `examples/gcd.py` | Python: the same GCD as an algorithm |
+| `examples/fir.py` | Python: 8-tap fixed-point filter with one multiplier |
+| `examples/mac.py` | Python: multiply-accumulate as a data plane |
+| `examples/mac_burst.asm.json` | chart that runs the multiply-accumulate data plane for `length` cycles |
 | `examples/traffic_light.sv` | RTL: traffic light with a side-road sensor |
 | `examples/spi_regs.sv` | RTL: four registers behind [spi_slave_simple](https://github.com/jaycordaro/spi_slave_simple) |
 
@@ -47,6 +54,27 @@ controller becomes a chart. You need `spi_slave.sv` from that repository to simu
   but add and move blocks with Page View off. Pages take the shape of the window, so page numbers can
   change when it is resized. File > Export Picture can save every page as a PDF, on letter paper.
 - Edit > Arrange Chart lays the chart out again.
+
+## Control plane and data plane
+
+The chart is the **control plane**. The **Data plane** tab beside it holds an optional block diagram in
+the style of Simulink, for the datapath. It is discrete time with a fixed step: one step is one clock
+cycle. Both become one module.
+
+![The data plane of examples/mac_burst.asm.json](docs/dataplane.png)
+
+- Drag a block from the library on the left, or double-click it. Drag from a block's output (right side)
+  to an input to wire it; a new wire to an input replaces the old one. Delete removes the selection.
+  Edit > Arrange Chart lays out the tab in front.
+- Blocks: Inport, Constant, Gain, Sum, Product, Bit Shift, Unit Delay (with optional enable and reset
+  inputs), Relational Operator, Logical Operator, Switch, Saturation, Convert, Outport.
+- Wires carry plain integers. Each output is as wide as it needs to be to hold every value it can
+  produce, and the type is shown on its wire. Values are cut only by Convert, by a Unit Delay with a
+  type and by an Outport that drives a narrower signal. A Unit Delay in a feedback loop needs a type.
+- An Inport named like a signal of the chart reads it; an Outport named like one drives it (mark it as
+  internal or output in the Signals tab). Other ports become ports of the module. This is how the chart
+  starts, stops and clears the datapath.
+- A loop needs a Unit Delay in it. Problems with blocks are listed under the diagram with the chart's.
 
 ## Actions, one per line
 
@@ -72,6 +100,65 @@ keeps its value while reset is active.
 
 **Other logic** is SystemVerilog copied into the module beside the state machine: instances,
 counters, functions. Tick a signal's Other logic box if that code drives it.
+
+## Python
+
+A chart whose boxes hold register transfers is an ASMD chart: state machine and datapath in one.
+Such a chart can start as a Python function, and any chart can be turned into a Python model.
+
+**Python to chart** (File > Import Python, or `py2asm.py`) takes a function like this:
+
+    def gcd(a: "u16", b: "u16") -> "u16":
+        while b != 0:
+            if a < b:
+                a, b = b, a
+            else:
+                a = a - b
+        return a
+
+- Sizes are written `"u8"`, `"s16"`, `bool`, or `"s16[8]"` for a list. Without one, a variable is 32 bits and signed.
+- The hardware waits for `start`, runs, and raises `done` for one cycle with the result, which then stays.
+- Variables become registers. Statements share a clock cycle until one needs a value set in that same
+  cycle; then a new state starts. Each pass of a loop takes at least one cycle. For a faster clock, split long
+  expressions over several statements.
+- Arithmetic is exact, as in Python. Only storing a value cuts it to the size of its variable.
+- It covers `if`, `while`, `for i in range(...)`, `break`, `continue`, `return`, whole-number arithmetic, `min`,
+  `max`, `abs`, lists of fixed size, constants and tables in the file, and calls to functions that are a
+  single `return`. No floats, slices or classes; the message names the line.
+- The file is read, never run.
+
+**Chart to Python** (File > Export Python Model, or `asm2py.py`) writes a class that behaves like the
+generated SystemVerilog in every clock cycle:
+
+    m = Gcd()
+    out = m.tick(start=1, a_in=48, b_in=36)
+    while not out.done:
+        out = m.tick(start=0)
+    print(out.result)
+
+It needs no packages. It has no X or Z: what is undefined in hardware is 0. Charts with instances or packages
+cannot be exported. The model is for simulation; `py2asm.py` does not read it back. The model covers the
+data plane too.
+
+**Python to data plane** (File > Import Python with a class, or `py2dp.py`) takes a class whose
+`step()` is one clock cycle. It goes into the Data plane tab of the chart that is open, which keeps its states:
+
+    from hw import Registers, saturate
+
+    class Mac(Registers):
+        acc: "s24" = 0                      # a Unit Delay of this type
+
+        def step(self, x: "s16", c: "s8", clear: bool, enable: bool):
+            y = saturate(self.acc >> 8, "s16")
+            self.acc = 0 if clear else self.acc + x * c if enable else self.acc
+            return y
+
+- Parameters become Inports, returned values Outports, attributes Unit Delays, and each operation a block.
+- `Registers` (from `hw.py`) makes the class cut a stored value to its type, as the hardware does, so the
+  class run as Python gives the same results as the RTL. Give an output a size with `wrap` or `saturate`.
+- Supported: `+ - *`, `>>` and `<<` by a constant, `//` by a power of two, comparisons, `and`/`or`/`not` on
+  conditions, `a if c else b`, `min`, `max`, `abs`, `wrap`, `saturate`, constants and one-line functions.
+  No `if` statements or loops in `step()`: everything happens in one cycle.
 
 ## rtl2asm
 
@@ -101,13 +188,17 @@ Differences from the original module:
 ## Limits
 
 One state machine per chart; a second one in the same module stays in Other logic or as a register.
+rtl2asm reads datapath logic into Other logic, not into the data plane. The data plane has one clock and
+one rate, and no arrays, fractions or floating point.
 
 ## Tests
 
     pip install -r requirements-dev.txt
     python -m pytest tests
 
-Most tests convert a design to a chart and back, then simulate both versions side by side. Those
+Most tests convert a design to a chart and back, then simulate both versions side by side. The Python
+tests do the same with random programs: the function, the model and the SystemVerilog have to agree.
+Random data planes are checked against a simulator written from the block definitions. Those
 need Icarus Verilog and Verilator, and are skipped without them.
 
 ## License

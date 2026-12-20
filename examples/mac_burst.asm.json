@@ -1,0 +1,399 @@
+{
+ "format": "asm2rtl",
+ "version": 1,
+ "module": "mac_burst",
+ "clock": "clk",
+ "reset": "rst_n",
+ "reset_style": "async_low",
+ "encoding": "binary",
+ "reset_state": 1,
+ "state_var": "state",
+ "internal_reset": false,
+ "other_logic": "",
+ "blocks": [
+  {
+   "id": 1,
+   "kind": "state",
+   "x": 70,
+   "y": 0,
+   "name": "IDLE",
+   "actions": "ready = 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 2,
+   "kind": "decision",
+   "x": 70,
+   "y": 110,
+   "name": "",
+   "actions": "",
+   "cond": "start",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  },
+  {
+   "id": 3,
+   "kind": "state",
+   "x": 70,
+   "y": 270,
+   "name": "CLEAR",
+   "actions": "clear = 1\ncount <= 0",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 4,
+   "kind": "state",
+   "x": 360,
+   "y": 0,
+   "name": "RUN",
+   "actions": "enable = 1\ncount <= count + 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  },
+  {
+   "id": 5,
+   "kind": "decision",
+   "x": 360,
+   "y": 130,
+   "name": "",
+   "actions": "",
+   "cond": "count == length - 1",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "left"
+  },
+  {
+   "id": 6,
+   "kind": "state",
+   "x": 360,
+   "y": 290,
+   "name": "DONE",
+   "actions": "done = 1",
+   "cond": "",
+   "code": "",
+   "true_side": "bottom",
+   "false_side": "right"
+  }
+ ],
+ "edges": [
+  {
+   "src": 1,
+   "port": "out",
+   "dst": 2
+  },
+  {
+   "src": 2,
+   "port": "true",
+   "dst": 3
+  },
+  {
+   "src": 2,
+   "port": "false",
+   "dst": 1
+  },
+  {
+   "src": 3,
+   "port": "out",
+   "dst": 4
+  },
+  {
+   "src": 4,
+   "port": "out",
+   "dst": 5
+  },
+  {
+   "src": 5,
+   "port": "true",
+   "dst": 6
+  },
+  {
+   "src": 5,
+   "port": "false",
+   "dst": 4
+  },
+  {
+   "src": 6,
+   "port": "out",
+   "dst": 1
+  }
+ ],
+ "signals": [
+  {
+   "name": "start",
+   "direction": "input",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "length",
+   "direction": "input",
+   "width": "8",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "ready",
+   "direction": "output",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "done",
+   "direction": "output",
+   "width": "1",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "clear",
+   "direction": "internal",
+   "width": "1",
+   "signed": false,
+   "value": "0",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "enable",
+   "direction": "internal",
+   "width": "1",
+   "signed": false,
+   "value": "0",
+   "array": "",
+   "external": false
+  },
+  {
+   "name": "count",
+   "direction": "internal",
+   "width": "8",
+   "signed": false,
+   "value": "",
+   "array": "",
+   "external": false
+  }
+ ],
+ "parameters": [],
+ "data_plane": {
+  "blocks": [
+   {
+    "id": 1,
+    "kind": "delay",
+    "name": "acc",
+    "x": 60,
+    "y": 409.9999999999999,
+    "params": {
+     "initial": "0",
+     "type": "s24",
+     "enable": false,
+     "reset": false
+    }
+   },
+   {
+    "id": 2,
+    "kind": "inport",
+    "name": "x",
+    "x": 60,
+    "y": 60.0,
+    "params": {
+     "type": "s16"
+    }
+   },
+   {
+    "id": 3,
+    "kind": "inport",
+    "name": "c",
+    "x": 60,
+    "y": 129.9999999999999,
+    "params": {
+     "type": "s8"
+    }
+   },
+   {
+    "id": 4,
+    "kind": "inport",
+    "name": "clear",
+    "x": 60,
+    "y": 199.9999999999999,
+    "params": {
+     "type": "u1"
+    }
+   },
+   {
+    "id": 5,
+    "kind": "inport",
+    "name": "enable",
+    "x": 60,
+    "y": 269.9999999999999,
+    "params": {
+     "type": "u1"
+    }
+   },
+   {
+    "id": 6,
+    "kind": "shift",
+    "name": "Shift1",
+    "x": 230,
+    "y": 409.9999999999999,
+    "params": {
+     "direction": "right",
+     "bits": "8"
+    }
+   },
+   {
+    "id": 7,
+    "kind": "convert",
+    "name": "Convert1",
+    "x": 400,
+    "y": 409.9999999999999,
+    "params": {
+     "type": "s16",
+     "overflow": "saturate"
+    }
+   },
+   {
+    "id": 8,
+    "kind": "constant",
+    "name": "Constant1",
+    "x": 60,
+    "y": 339.9999999999999,
+    "params": {
+     "value": "0",
+     "type": ""
+    }
+   },
+   {
+    "id": 9,
+    "kind": "product",
+    "name": "Product1",
+    "x": 230,
+    "y": 95.0,
+    "params": {}
+   },
+   {
+    "id": 10,
+    "kind": "sum",
+    "name": "Sum1",
+    "x": 400,
+    "y": 252.4999999999999,
+    "params": {
+     "signs": "++"
+    }
+   },
+   {
+    "id": 11,
+    "kind": "switch",
+    "name": "Switch1",
+    "x": 570,
+    "y": 310.83333333333314,
+    "params": {}
+   },
+   {
+    "id": 12,
+    "kind": "switch",
+    "name": "Switch2",
+    "x": 740,
+    "y": 283.611111111111,
+    "params": {}
+   },
+   {
+    "id": 13,
+    "kind": "outport",
+    "name": "y",
+    "x": 910,
+    "y": 409.9999999999999,
+    "params": {}
+   }
+  ],
+  "wires": [
+   {
+    "src": 1,
+    "dst": 6,
+    "port": 0
+   },
+   {
+    "src": 6,
+    "dst": 7,
+    "port": 0
+   },
+   {
+    "src": 2,
+    "dst": 9,
+    "port": 0
+   },
+   {
+    "src": 3,
+    "dst": 9,
+    "port": 1
+   },
+   {
+    "src": 1,
+    "dst": 10,
+    "port": 0
+   },
+   {
+    "src": 9,
+    "dst": 10,
+    "port": 1
+   },
+   {
+    "src": 10,
+    "dst": 11,
+    "port": 0
+   },
+   {
+    "src": 5,
+    "dst": 11,
+    "port": 1
+   },
+   {
+    "src": 1,
+    "dst": 11,
+    "port": 2
+   },
+   {
+    "src": 8,
+    "dst": 12,
+    "port": 0
+   },
+   {
+    "src": 4,
+    "dst": 12,
+    "port": 1
+   },
+   {
+    "src": 11,
+    "dst": 12,
+    "port": 2
+   },
+   {
+    "src": 12,
+    "dst": 1,
+    "port": 0
+   },
+   {
+    "src": 7,
+    "dst": 13,
+    "port": 0
+   }
+  ]
+ }
+}

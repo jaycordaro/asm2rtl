@@ -105,6 +105,45 @@ class Parameter:
 
 
 @dataclass
+class DataBlock:
+    """A block of the data plane. Its output is the signal called `name`."""
+    id: int
+    kind: str
+    name: str = ""
+    x: float = 0            # centre
+    y: float = 0            # centre
+    params: dict = field(default_factory=dict)
+
+
+@dataclass
+class Wire:
+    src: int                # block whose output it carries
+    dst: int
+    port: int               # input of dst, from 0
+
+
+@dataclass
+class DataPlane:
+    blocks: dict[int, DataBlock] = field(default_factory=dict)
+    wires: list[Wire] = field(default_factory=list)
+
+    def source(self, dst, port):
+        return next((w.src for w in self.wires if (w.dst, w.port) == (dst, port)), None)
+
+    def to_data(self):
+        return {"blocks": [asdict(b) for b in self.blocks.values()],
+                "wires": [asdict(w) for w in self.wires]}
+
+    @classmethod
+    def from_data(cls, data):
+        blocks = [DataBlock(**b) for b in data["blocks"]]
+        plane = cls({b.id: b for b in blocks}, [Wire(**w) for w in data["wires"]])
+        if any(w.src not in plane.blocks or w.dst not in plane.blocks for w in plane.wires):
+            raise ValueError("the file is damaged (a wire has no block)")
+        return plane
+
+
+@dataclass
 class Chart:
     module: str = "my_asm"
     clock: str = "clk"
@@ -119,6 +158,7 @@ class Chart:
     edges: list[Edge] = field(default_factory=list)
     signals: list[Signal] = field(default_factory=list)
     parameters: list[Parameter] = field(default_factory=list)
+    data_plane: DataPlane | None = None     # optional Simulink-style datapath beside the chart
 
     # ---- editing
     def add_block(self, kind, x=0, y=0, **kw):
@@ -186,6 +226,10 @@ class Chart:
     def to_json(self):
         data = asdict(self)
         data["blocks"] = list(data["blocks"].values())
+        if self.data_plane and self.data_plane.blocks:
+            data["data_plane"] = self.data_plane.to_data()
+        else:
+            del data["data_plane"]          # files without one stay as they were
         return json.dumps({"format": FORMAT, "version": VERSION, **data}, indent=1)
 
     @classmethod
@@ -200,6 +244,8 @@ class Chart:
             edges = [Edge(**e) for e in data.pop("edges")]
             signals = [Signal(**s) for s in data.pop("signals")]
             parameters = [Parameter(**p) for p in data.pop("parameters")]
+            plane = data.pop("data_plane", None)
+            data["data_plane"] = DataPlane.from_data(plane) if plane else None
             chart = cls(blocks={b.id: b for b in blocks}, edges=edges, signals=signals,
                         parameters=parameters, **data)
         except (KeyError, TypeError, json.JSONDecodeError) as err:

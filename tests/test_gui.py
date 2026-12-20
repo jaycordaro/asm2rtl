@@ -187,6 +187,95 @@ def test_import_verilog(win):
     assert win.current_code() == before
 
 
+def test_python_both_ways(win, monkeypatch):
+    win.open_path(ROOT / "examples" / "gcd.py")
+    assert win.is_modified() and "module gcd" in win.code and "a_next = a - b" in win.code
+    space = {}
+    exec(win.python_model(), space)             # the model asm2rtl just wrote
+    model = space["Gcd"]()
+    out = model.tick(start=1, a_in=48, b_in=36)
+    while not out.done:
+        out = model.tick(start=0)
+    assert out.result == 12
+    shown = []
+    monkeypatch.setattr("asm2rtl.QMessageBox.warning", lambda *a: shown.append(a[2]))
+    win.import_python_file(ROOT / "tests" / "lockstep.py", "flat")
+    assert shown and "module gcd" in win.code
+
+
+def test_data_plane_editing(win, tmp_path, app):
+    """Add blocks from the library, wire them with the mouse, set a parameter, undo, save, open."""
+    win.planes.setCurrentIndex(1)
+    pane, scene, view = win.data_pane, win.data_scene, win.data_pane.view
+    app.processEvents()
+    for kind in ("inport", "gain", "outport"):
+        pane.add_in_middle(kind)
+    plane = win.chart.data_plane
+    inport, gain, outport = sorted(plane.blocks.values(), key=lambda b: b.id)
+    for b, x in ((inport, 0), (gain, 120), (outport, 240)):
+        scene.items_by_id[b.id].setPos(x, 0)
+    app.processEvents()
+
+    def drag(src, dst, port):
+        a = view.mapFromScene(scene.items_by_id[src.id].output_point())
+        b = view.mapFromScene(scene.items_by_id[dst.id].input_point(port))
+        vp = view.viewport()
+        QTest.mousePress(vp, LEFT, pos=a)
+        QTest.mouseMove(vp, b)
+        QTest.mouseRelease(vp, LEFT, pos=b)
+        app.processEvents()
+    drag(inport, gain, 0)
+    drag(gain, outport, 0)
+    assert len(plane.wires) == 2
+    win.refresh_code()
+    assert "assign out1 = Gain1;" in win.code and "input  logic signed [15:0] in1" in win.code
+
+    scene.clearSelection()
+    scene.items_by_id[gain.id].setSelected(True)
+    app.processEvents()
+    assert win.block_stack.currentWidget() is win.data_panel
+    box = win.data_panel.widgets["gain"]
+    box.selectAll()
+    QTest.keyClicks(box, "-5")
+    win.refresh_code()
+    assert "assign Gain1 = 19'(in1) * (-19'sd5);" in win.code
+    assert "Output type: s19" in win.data_panel.info.text()
+
+    win.step_history(-1)
+    assert win.chart.data_plane.blocks[gain.id].params["gain"] != "-5"
+    win.step_history(1)
+    assert win.chart.data_plane.blocks[gain.id].params["gain"] == "-5"
+
+    scene.clearSelection()
+    scene.items_by_id[gain.id].setSelected(True)
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert gain.id not in win.chart.data_plane.blocks and win.chart.data_plane.wires == []
+    win.step_history(-1)
+    assert len(win.chart.data_plane.wires) == 2
+
+    path = tmp_path / "plane.asm.json"
+    win._write_chart(path)
+    again = Chart.from_json(path.read_text())
+    assert again.data_plane == win.chart.data_plane
+
+
+def test_data_plane_from_python(win, monkeypatch):
+    """A class with step() goes onto the data plane of the open chart; the control plane stays."""
+    win.open_path(ROOT / "examples" / "gcd.asm.json")
+    states = len(win.chart.blocks)
+    monkeypatch.setattr("asm2rtl.QMessageBox.question", lambda *a: None)
+    win.import_python_file(ROOT / "examples" / "mac.py")
+    assert len(win.chart.blocks) == states and win.chart.data_plane and win.planes.currentIndex() == 1
+    assert "assign y = Convert1;" in win.code and "module gcd" in win.code
+    space = {}
+    exec(win.python_model(), space)             # the model asm2rtl just wrote
+    assert "Gcd" in space
+    shown = []
+    monkeypatch.setattr("asm2rtl.QMessageBox.warning", lambda *a: shown.append(a[2]))
+    win.arrange_chart()                         # arranges the data plane, the tab in front
+    assert len(win.chart.blocks) == states and not shown
+
+
 def test_quitting_with_a_block_selected_does_not_crash(tmp_path):
     script = f"""
 import sys; sys.path.insert(0, {str(ROOT)!r})

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """asm2rtl: draw an algorithmic state machine chart and get SystemVerilog.
 
-    python asm2rtl.py [chart.asm.json or design.sv]
+    python asm2rtl.py [chart.asm.json, design.sv or algorithm.py]
 """
 import re
 import shutil
@@ -25,16 +25,22 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
                              QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
                              QToolButton, QVBoxLayout, QWidget)
 
-from asm_model import (DECISION, DIRECTIONS, ENCODINGS, KEYWORDS, OUTPUT, STATE, Chart, Parameter,
+from asm_model import (DataPlane, DECISION, DIRECTIONS, ENCODINGS, KEYWORDS, OUTPUT, STATE, Chart, Parameter,
                        Signal, undeclared, validate)
 from canvas import BAD, FILL, INK, KIND_NAMES, OPEN, ChartScene, ChartView, mono
 from layout import arrange
 from pages import PAPER, shaped
+from py2asm import convert_text, function_names
+from py2dp import class_names as data_class_names
+from py2dp import convert_text as data_from_python
+from dataplane import Analysis, arrange as arrange_data, check, inputs as dp_inputs
+from dataplane_view import DataBlockPanel, DataPane
 from sv_gen import generate
 
 EXAMPLES = Path(__file__).resolve().parent / "examples"
 FILTER = "ASM chart (*.asm.json)"
 RTL_FILTER = "Verilog (*.sv *.v *.svh *.vh)"
+PYTHON_FILTER = "Python (*.py)"
 ACTION_HELP = ("One action per line:\n"
                "busy\t\thigh in this cycle\n"
                "sel = 2'd3\tset in this cycle\n"
@@ -439,8 +445,15 @@ class MainWindow(QMainWindow):
         self.signal_panel = SignalPanel(self)
         self.module_panel = ModulePanel(self)
         self.logic_panel = LogicPanel(self)
+        self.data_pane = DataPane()
+        self.data_scene = self.data_pane.scene
+        self.data_panel = DataBlockPanel()
+        self.block_stack = QStackedWidget()
+        self.block_stack.addWidget(self.block_panel)
+        self.block_stack.addWidget(self.data_panel)
+        self.analysis = None
         self.tabs = QTabWidget()
-        for panel, name in ((self.block_panel, "Block"), (self.signal_panel, "Signals"),
+        for panel, name in ((self.block_stack, "Block"), (self.signal_panel, "Signals"),
                             (self.module_panel, "Module"), (self.logic_panel, "Other logic")):
             self.tabs.addTab(panel, name)
         self.preview = QPlainTextEdit(readOnly=True, lineWrapMode=QPlainTextEdit.LineWrapMode.NoWrap)
@@ -451,8 +464,12 @@ class MainWindow(QMainWindow):
         self.problem_list.itemActivated.connect(self.go_to_problem)
         self.problem_list.itemClicked.connect(self.go_to_problem)
 
+        self.planes = QTabWidget()
+        self.planes.addTab(self.view, "Control plane")
+        self.planes.addTab(self.data_pane, "Data plane")
+        self.planes.currentChanged.connect(self.plane_changed)
         left = QSplitter(Qt.Orientation.Vertical)
-        left.addWidget(self.view)
+        left.addWidget(self.planes)
         left.addWidget(self.problem_list)
         left.setSizes([680, 110])
         right = QSplitter(Qt.Orientation.Vertical)
@@ -474,6 +491,9 @@ class MainWindow(QMainWindow):
         self.scene.edited.connect(self.commit)
         self.scene.placed.connect(lambda: self.set_tool(None))
         self.scene.edit_requested.connect(self.edit_block)
+        self.data_scene.edited.connect(self.data_edited)
+        self.data_scene.selection.connect(self.data_selected)
+        self.data_panel.changed.connect(self.data_param_changed)
         self._build_actions()
         self.shape_timer = QTimer(self, singleShot=True, interval=150)
         self.shape_timer.timeout.connect(self.reshape_pages)
@@ -485,6 +505,7 @@ class MainWindow(QMainWindow):
         for bar in (self.view.horizontalScrollBar(), self.view.verticalScrollBar()):
             bar.valueChanged.connect(lambda _: self.update_page_tools())
         self.set_chart(Chart(), None)
+        self.view.setFocus()
         if path:
             self.open_path(path)
 
@@ -509,11 +530,13 @@ class MainWindow(QMainWindow):
                          lambda p=p: self.open_example(p))
         m.addSeparator()
         self._action(m, "Import Verilog…", self.import_rtl, "Ctrl+I")
+        self._action(m, "Import Python…", self.import_python, "Ctrl+Shift+I")
         m.addSeparator()
         self._action(m, "Save", self.save, key.Save)
         self._action(m, "Save As…", self.save_as, key.SaveAs)
         m.addSeparator()
         export = self._action(m, "Export SystemVerilog…", self.export_sv, "Ctrl+E")
+        self._action(m, "Export Python Model…", self.export_python)
         self._action(m, "Export Picture…", self.export_picture, "Ctrl+Shift+E")
         m.addSeparator()
         self._action(m, "Quit", self.close, key.Quit).setMenuRole(QAction.MenuRole.QuitRole)
@@ -718,10 +741,11 @@ class MainWindow(QMainWindow):
         self.show_chart(chart)
         self.show_page(0) if self.scene.pages else self.view.fit()
 
-    def show_chart(self, chart, selected=()):
+    def show_chart(self, chart, selected=(), selected_data=()):
         self.set_tool(None)
         self.chart = chart
         self.scene.load(chart, selected)
+        self.data_scene.load(chart.data_plane or DataPlane(), selected_data)
         self.signal_panel.load()
         self.module_panel.load()
         self.logic_panel.load()
@@ -751,7 +775,8 @@ class MainWindow(QMainWindow):
             self.position += step
             self.last_key = None
             keep = [b.id for b in self.scene.selected_blocks()]
-            self.show_chart(Chart.from_json(self.history[self.position]), keep)
+            keep_data = [b.id for b in self.data_scene.selected_blocks()]
+            self.show_chart(Chart.from_json(self.history[self.position]), keep, keep_data)
 
     def is_modified(self):
         return self.history[self.position] != self.saved
@@ -769,19 +794,68 @@ class MainWindow(QMainWindow):
         if block is not self.block_panel.block or block is None:
             self.block_panel.show_block(block)
         if block:
-            self.tabs.setCurrentWidget(self.block_panel)
+            self.block_stack.setCurrentWidget(self.block_panel)
+            self.tabs.setCurrentWidget(self.block_stack)
+
+    # ---- data plane
+    def plane_changed(self, index):
+        (self.data_pane.view if index == 1 else self.view).setFocus()
+        if index == 1:
+            self.data_selected(next(iter(self.data_scene.selected_blocks()), None))
+        else:
+            self.block_stack.setCurrentWidget(self.block_panel)
+
+    def data_selected(self, block):
+        if self.planes.currentIndex() != 1:
+            return
+        if block is None:
+            self.data_panel.block = None
+            self.block_stack.setCurrentWidget(self.block_panel)
+            self.block_panel.show_block(None)
+            return
+        if block is not self.data_panel.block:
+            self.data_panel.show_block(block, self.type_of(block))
+        self.block_stack.setCurrentWidget(self.data_panel)
+        self.tabs.setCurrentWidget(self.block_stack)
+
+    def type_of(self, block):
+        t = self.analysis.types.get(block.id) if self.analysis else None
+        return str(t) if t else ""
+
+    def data_edited(self, key=None):
+        """The data plane belongs to the chart once it has a block, and leaves it when it has none."""
+        plane = self.data_scene.plane
+        self.chart.data_plane = plane if plane.blocks else None
+        self.commit(key)
+
+    def data_param_changed(self, key):
+        block = self.data_panel.block
+        plane = self.data_scene.plane
+        count = len(dp_inputs(block))
+        plane.wires = [w for w in plane.wires if w.dst != block.id or w.port < count]
+        item = self.data_scene.items_by_id.get(block.id)
+        if item is not None:
+            item.prepareGeometryChange()
+            item.update()
+        if key.endswith((".signs", ".enable", ".reset", ".inputs", ".op")):
+            self.data_scene.load(plane, {block.id})
+        self.data_scene.reroute(block.id)
+        self.data_edited(key)
 
     def edit_block(self):
         if self.scene.selected_blocks():
-            self.tabs.setCurrentWidget(self.block_panel)
+            self.block_stack.setCurrentWidget(self.block_panel)
+            self.tabs.setCurrentWidget(self.block_stack)
             self.block_panel.focus_editor()
 
     def refresh_code(self):
         self.refresh_timer.stop()
-        self.problems = validate(self.chart) if self.chart.blocks else []
+        has_data = bool(self.chart.data_plane and self.chart.data_plane.blocks)
+        self.problems = check(self.chart) if self.chart.blocks or has_data else []
+        self.analysis = Analysis(self.chart) if has_data else None
         errors = [p for p in self.problems if p.severity == "error"]
         self.code = ""
-        if not self.chart.blocks:
+        if not self.chart.blocks and not has_data:
             text = "// The SystemVerilog appears here as you draw."
         elif errors:
             count = "1 error" if len(errors) == 1 else f"{len(errors)} errors"
@@ -798,6 +872,9 @@ class MainWindow(QMainWindow):
             self.preview.setPlainText(text)
             bar.setValue(at)
         self.scene.show_problems(self.problems)
+        self.data_scene.show_analysis(self.analysis, self.problems)
+        if self.data_panel.block is not None:
+            self.data_panel.set_type(self.type_of(self.data_panel.block))
         self.problem_list.clear()
         for p in self.problems:
             item = QListWidgetItem(f"{p.severity.capitalize()}: {p.message}")
@@ -809,7 +886,14 @@ class MainWindow(QMainWindow):
 
     def go_to_problem(self, item):
         bid = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(bid, tuple) and bid[1] in self.data_scene.items_by_id:
+            self.planes.setCurrentIndex(1)
+            self.data_scene.clearSelection()
+            self.data_scene.items_by_id[bid[1]].setSelected(True)
+            self.data_pane.view.centerOn(self.data_scene.items_by_id[bid[1]])
+            return
         if bid in self.scene.blocks:
+            self.planes.setCurrentIndex(0)
             self.scene.clearSelection()
             self.scene.blocks[bid].setSelected(True)
             if self.view.transform().m11() < 0.6:       # too small to read
@@ -870,13 +954,79 @@ class MainWindow(QMainWindow):
         except (OSError, ValueError) as err:
             QMessageBox.warning(self, "Cannot import", str(err))
             return
+        self.show_imported(chart, notes)
+
+    def show_imported(self, chart, notes):
         self.set_chart(chart, None)
         self.saved = None               # it exists nowhere yet, so closing should ask
         self.update_title()
         if notes:
             QMessageBox.information(self, "Imported with notes", "\n\n".join(notes))
 
+    def import_python(self):
+        if self.confirm_discard():
+            name, _ = QFileDialog.getOpenFileName(self, "Import Python", self._folder(), PYTHON_FILTER)
+            if name:
+                self.import_python_file(name)
+
+    def import_python_file(self, path, function=None):
+        """A function becomes the control plane (an ASMD chart), a class with step() the data plane.
+        The file is read, not run."""
+        try:
+            text = Path(path).read_text(encoding="utf-8")
+            classes = data_class_names(text)
+            names = []
+            if function not in classes:
+                try:
+                    names = [n for n in function_names(text) if n not in ("wrap", "saturate")]
+                except ValueError:
+                    if not classes:
+                        raise
+            if function is None and len(names) + len(classes) > 1:
+                choices = [f"Control plane: {n}()" for n in names] + [f"Data plane: class {n}" for n in classes]
+                picked, ok = QInputDialog.getItem(self, "Import Python", "What to convert:", choices,
+                                                  len(choices) - 1, False)
+                if not ok:
+                    return
+                function = picked.split()[-1].rstrip("()")
+            elif function is None:
+                function = (classes or names or [None])[0]
+            if function in classes:
+                self.import_data_plane(text, function)
+                return
+            chart, notes = convert_text(text, function)
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "Cannot import", f"{Path(path).name}: {err}")
+            return
+        self.show_imported(chart, notes)
+
+    def import_data_plane(self, text, name):
+        """Put a Python class on the data plane of the chart that is open; the control plane stays."""
+        plane, notes = data_from_python(text, name, self.chart)
+        if self.chart.data_plane and self.chart.data_plane.blocks:
+            button = QMessageBox.StandardButton
+            if QMessageBox.question(self, "Replace the data plane?",
+                                    "This chart already has a data plane. Replace it?",
+                                    button.Yes | button.Cancel) != button.Yes:
+                return
+        if not self.chart.blocks and not (self.chart.data_plane and self.chart.data_plane.blocks):
+            self.chart.module = name.lower()
+        self.chart.data_plane = plane
+        self.show_chart(self.chart)
+        self.commit()
+        self.planes.setCurrentIndex(1)
+        self.data_pane.view.fit()
+        if notes:
+            QMessageBox.information(self, "Imported with notes", "\n\n".join(notes))
+
     def arrange_chart(self):
+        if self.planes.currentIndex() == 1:
+            if self.data_scene.plane.blocks:
+                arrange_data(self.data_scene.plane)
+                self.data_scene.load(self.data_scene.plane)
+                self.data_edited()
+                self.data_pane.view.fit()
+            return
         if self.chart.blocks:
             arrange(self.chart)
             self.scene.load(self.chart)
@@ -887,6 +1037,9 @@ class MainWindow(QMainWindow):
     def open_path(self, path):
         if Path(path).suffix in (".sv", ".v"):
             self.import_paths([path])
+            return
+        if Path(path).suffix == ".py":
+            self.import_python_file(path)
             return
         try:
             chart = Chart.from_json(Path(path).read_text(encoding="utf-8"))
@@ -942,6 +1095,29 @@ class MainWindow(QMainWindow):
                                                   "SystemVerilog (*.sv)")
             if name:
                 self._write(name, code)
+
+    def python_model(self):
+        """Source of a Python model that behaves like the generated code, or None after a message."""
+        if not self.current_code():
+            return None
+        try:
+            from asm2py import convert
+        except ImportError:
+            QMessageBox.warning(self, "Cannot export", "The Python model needs the pyslang package:\n"
+                                "pip install pyslang")
+            return None
+        try:
+            return convert(self.chart)
+        except ValueError as err:
+            QMessageBox.warning(self, "Cannot export a Python model", str(err))
+            return None
+
+    def export_python(self):
+        if text := self.python_model():
+            start = Path(self._folder()) / f"{self.chart.module}_model.py"
+            name, _ = QFileDialog.getSaveFileName(self, "Export Python model", str(start), PYTHON_FILTER)
+            if name:
+                self._write(name, text)
 
     def lint(self):
         code = self.current_code()
