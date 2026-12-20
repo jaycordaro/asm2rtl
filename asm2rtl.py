@@ -6,7 +6,9 @@
 import re
 import shutil
 import subprocess
+import signal
 import sys
+import traceback
 import tempfile
 import time
 from pathlib import Path
@@ -19,8 +21,8 @@ from PyQt6.QtSvg import QSvgGenerator
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog,
                              QFormLayout, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-                             QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
-                             QVBoxLayout, QWidget)
+                             QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget,
+                             QToolButton, QVBoxLayout, QWidget)
 
 from asm_model import (DECISION, DIRECTIONS, ENCODINGS, KEYWORDS, OUTPUT, STATE, Chart, Parameter,
                        Signal, undeclared, validate)
@@ -517,9 +519,11 @@ class MainWindow(QMainWindow):
                       context=Qt.ShortcutContext.WidgetShortcut)
 
         m = bar.addMenu("View")
-        self._action(m, "Zoom In", lambda: self.view.zoom(1.25), key.ZoomIn)
-        self._action(m, "Zoom Out", lambda: self.view.zoom(0.8), key.ZoomOut)
-        self._action(m, "Fit Chart", self.view.fit, "Ctrl+0")
+        zoom_in = self._action(m, "Zoom In", lambda: self.view.zoom(1.25))
+        zoom_in.setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+=")])
+        zoom_out = self._action(m, "Zoom Out", lambda: self.view.zoom(0.8), "Ctrl+-")
+        self._action(m, "Actual Size", self.view.actual_size, "Ctrl+1")
+        fit = self._action(m, "Fit Chart", self.view.fit, "Ctrl+0")
 
         m = bar.addMenu("Code")
         copy = self._action(m, "Copy SystemVerilog", self.copy_code, "Ctrl+Shift+C")
@@ -541,6 +545,13 @@ class MainWindow(QMainWindow):
             self.tools[kind] = action
             QShortcut(QKeySequence(letter), self.view, lambda k=kind: self.set_tool(k),
                       context=Qt.ShortcutContext.WidgetShortcut)
+        self.pan_action = QAction("Pan", self, checkable=True)
+        self.pan_action.setToolTip("Drag to move around the chart (H). "
+                                   "Or hold space and drag, or drag with the middle button.")
+        self.pan_action.triggered.connect(lambda on: self.set_tool("pan" if on else None))
+        self.tool_group.addAction(self.pan_action)
+        QShortcut(QKeySequence("H"), self.view, lambda: self.set_tool("pan"),
+                  context=Qt.ShortcutContext.WidgetShortcut)
         QShortcut(QKeySequence("Escape"), self.view, lambda: self.set_tool(None),
                   context=Qt.ShortcutContext.WidgetShortcut)
         for k in ("Return", "Enter"):
@@ -549,20 +560,41 @@ class MainWindow(QMainWindow):
         tools.addSeparator()
         for action in (copy, export, lint):
             tools.addAction(action)
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        tools.addWidget(spacer)
+        tools.addAction(self.pan_action)
+        zoom_out.setIconText("\u2212")
+        zoom_in.setIconText("+")
+        fit.setIconText("Fit")
+        self.zoom_button = QToolButton(text="100%", toolTip="Actual size")
+        self.zoom_button.setMinimumWidth(56)
+        self.zoom_button.clicked.connect(self.view.actual_size)
+        self.view.zoomed.connect(lambda z: self.zoom_button.setText(f"{100 * z:.0f}%"))
+        tools.addAction(zoom_out)
+        tools.addWidget(self.zoom_button)
+        tools.addAction(zoom_in)
+        tools.addAction(fit)
 
     def set_tool(self, kind):
+        hand = kind == "pan"
+        self.pan_action.setChecked(hand)
+        kind = None if hand else kind
         self.scene.tool = kind
         for k, action in self.tools.items():
             action.setChecked(k == kind)
         if kind:
             self.view.setDragMode(ChartView.DragMode.NoDrag)
-            self.view.viewport().setCursor(Qt.CursorShape.CrossCursor)
             self.view.setFocus()
             self.statusBar().showMessage(f"Click to place a {KIND_NAMES[kind].lower()}; Esc cancels")
         else:
             self.view.setDragMode(ChartView.DragMode.RubberBandDrag)
-            self.view.viewport().unsetCursor()
-            self.statusBar().clearMessage()
+            if hand:
+                self.view.setFocus()
+                self.statusBar().showMessage("Drag to move around the chart; Esc when done")
+            else:
+                self.statusBar().clearMessage()
+        self.view.set_hand(hand)
 
     # ---- chart, undo, refresh
     def set_chart(self, chart, path):
@@ -665,6 +697,8 @@ class MainWindow(QMainWindow):
         if bid in self.scene.blocks:
             self.scene.clearSelection()
             self.scene.blocks[bid].setSelected(True)
+            if self.view.transform().m11() < 0.6:       # too small to read
+                self.view.actual_size()
             self.view.centerOn(self.scene.blocks[bid])
 
     # ---- files
@@ -872,7 +906,22 @@ class MainWindow(QMainWindow):
             event.ignore()
 
 
+def report_error(kind, error, trace):
+    """Show an unexpected error; without this hook PyQt would abort and lose the chart."""
+    traceback.print_exception(kind, error, trace)
+    if not report_error.showing:
+        report_error.showing = True
+        QMessageBox.critical(None, "asm2rtl", f"Something went wrong: {error or kind.__name__}\n\n"
+                             "The chart is still open. Details are in the terminal.")
+        report_error.showing = False
+
+
+report_error.showing = False
+
+
 def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)        # Ctrl-C in the terminal quits
+    sys.excepthook = report_error
     app = QApplication(sys.argv)
     app.setApplicationName("asm2rtl")
     window = MainWindow(sys.argv[1] if len(sys.argv) > 1 else None)

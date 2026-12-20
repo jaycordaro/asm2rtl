@@ -7,7 +7,7 @@ from PyQt6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QP
 from PyQt6.QtWidgets import (QGraphicsItem, QGraphicsPathItem, QGraphicsScene, QGraphicsView, QMenu)
 
 from asm_model import DECISION, OUTPUT, STATE, display_lines
-from router import route_all
+from router import CLEAR, SMALL, route_all
 
 GRID = 10
 PAPER, INK, MUTED = QColor("#fbfbfa"), QColor("#24292f"), QColor("#8a9099")
@@ -262,6 +262,7 @@ class ChartScene(QGraphicsScene):
         self.clear()
         self.blockSignals(False)
         self.chart, self.blocks, self.arrows = chart, {}, {}
+        self.routed = {}                # arrow -> (what its route depended on, points)
         self.link = self.link_line = None
         for b in chart.blocks.values():
             self._add_item(b)
@@ -298,12 +299,28 @@ class ChartScene(QGraphicsScene):
             moving = {b.id for b in self.selected_blocks()}
             links = [k for k in links if moving & {k[1], k[3]}]
         rects = {bid: item.scene_rect() for bid, item in self.blocks.items()}
+        ends = {k[0]: (rects[k[1]], k[2], rects[k[3]], exits[k[3]]) for k in links}
+        if len(rects) > SMALL:          # in a large chart, leave arrows that are still fine
+            links = [k for k in links if not self._still_fits(k[0], ends[k[0]], rects)]
         for key, points in route_all(rects, links, exits).items():
             self.arrows[key].set_points(points)
+            self.routed[key] = ends[key], points
+        self.routed_rects = rects
+        self.setSceneRect(self.sceneRect().united(self.chart_rect().adjusted(-2000, -2000, 2000, 2000)))
         for bid, item in self.blocks.items():
             for name, port in item.ports.items():
                 port.connected = (bid, name) in wanted
                 port.update()
+
+    def _still_fits(self, key, ends, rects):
+        """Same ends as when it was routed, and no block has moved into its way since."""
+        before, points = self.routed.get(key, (None, ()))
+        if before != ends or key not in self.arrows:
+            return False
+        moved = [r for bid, r in rects.items() if self.routed_rects.get(bid) != r]
+        return not any(min(ax, bx) < r + CLEAR and max(ax, bx) > l - CLEAR
+                       and min(ay, by) < b + CLEAR and max(ay, by) > t - CLEAR
+                       for l, t, r, b in moved for (ax, ay), (bx, by) in zip(points, points[1:]))
 
     def refresh_block(self, bid):
         self.blocks[bid].refresh()
@@ -440,18 +457,26 @@ class ChartScene(QGraphicsScene):
 
 
 class ChartView(QGraphicsView):
+    zoomed = pyqtSignal(float)
+    MIN_ZOOM, MAX_ZOOM = 0.02, 5
+
     def __init__(self, scene):
         super().__init__(scene)
+        self.hand = self.space = False      # pan tool chosen, space bar held
+        self.grabbed = None                 # last mouse position while panning
+        self.setSceneRect(-200000, -200000, 400000, 400000)     # room to pan at any zoom
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
         self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
-        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.NoAnchor)
         self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
     def drawBackground(self, painter, rect):
         super().drawBackground(painter, rect)
-        step = GRID * (2 if self.transform().m11() > 0.6 else 10)
+        step = 2 * GRID
+        while step * self.transform().m11() < 12:
+            step *= 5
         painter.setPen(QPen(QColor("#d5d8dc"), 1.2 / self.transform().m11()))
         x0, y0 = math.floor(rect.left() / step) * step, math.floor(rect.top() / step) * step
         painter.drawPoints(QPolygonF([QPointF(x0 + i * step, y0 + j * step)
@@ -470,32 +495,112 @@ class ChartView(QGraphicsView):
                          "Press S, then click to place the first state.\n"
                          "Drag from the dot on a block to draw an arrow.")
 
-    def zoom(self, factor):
-        scale = self.transform().m11() * factor
-        if 0.15 < scale < 5:
-            self.scale(factor, factor)
+    def zoom(self, factor, at=None):
+        """Scale the view, keeping the chart point under `at` (default: the centre) in place."""
+        now = self.transform().m11()
+        # a huge chart can be fitted below the minimum; zooming in from there must still work
+        new = min(max(now * factor, min(self.MIN_ZOOM, now)), self.MAX_ZOOM)
+        at = QPointF(self.viewport().rect().center()) if at is None else at
+        fixed = self.viewportTransform().inverted()[0].map(at)
+        self.scale(new / now, new / now)
+        shift = self.viewportTransform().map(fixed) - at
+        self.pan(-shift.x(), -shift.y())
+        self.zoomed.emit(new)
+
+    def actual_size(self):
+        self.zoom(1 / self.transform().m11())
+
+    def pan(self, dx, dy):
+        for bar, d in ((self.horizontalScrollBar(), dx), (self.verticalScrollBar(), dy)):
+            bar.setValue(bar.value() - round(d))
 
     def fit(self):
         rect = self.scene().chart_rect()
         if rect.isNull():
             self.resetTransform()
             self.centerOn(0, 200)
+            self.zoomed.emit(1.0)
             return
         self.fitInView(rect.adjusted(-30, -30, 30, 30), Qt.AspectRatioMode.KeepAspectRatio)
         if self.transform().m11() > 1.2:
             self.resetTransform()
             self.scale(1.2, 1.2)
             self.centerOn(rect.center())
+        self.zoomed.emit(self.transform().m11())
+
+    # ---- panning: the Pan tool, space + drag, or the middle button
+    def set_hand(self, on):
+        self.hand = on
+        self.show_cursor()
+
+    def show_cursor(self):
+        if self.grabbed is not None:
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self.hand or self.space:
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
+        elif self.scene().tool:
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            self.viewport().unsetCursor()
+
+    def mousePressEvent(self, event):
+        left = event.button() == Qt.MouseButton.LeftButton
+        if event.buttons() == event.button() and (
+                event.button() == Qt.MouseButton.MiddleButton or left and (self.hand or self.space)):
+            self.grabbed = event.position()
+            self.show_cursor()
+        elif self.grabbed is None:
+            super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self.hand or self.space or event.button() == Qt.MouseButton.MiddleButton:
+            self.mousePressEvent(event)
+        else:
+            super().mouseDoubleClickEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.grabbed is not None:
+            d = event.position() - self.grabbed
+            self.grabbed = event.position()
+            self.pan(d.x(), d.y())
+        elif event.buttons() or not (self.hand or self.space):
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self.grabbed is None:
+            super().mouseReleaseEvent(event)
+        elif not event.buttons():
+            self.grabbed = None
+            self.show_cursor()
+
+    def keyPressEvent(self, event):
+        if event.key() != Qt.Key.Key_Space:
+            super().keyPressEvent(event)
+        elif not event.isAutoRepeat():
+            self.space = True
+            self.show_cursor()
+
+    def keyReleaseEvent(self, event):
+        if event.key() != Qt.Key.Key_Space:
+            super().keyReleaseEvent(event)
+        elif not event.isAutoRepeat():
+            self.space = False
+            self.show_cursor()
+
+    def focusOutEvent(self, event):
+        self.space = False
+        self.show_cursor()
+        super().focusOutEvent(event)
 
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            self.zoom(1.0015 ** event.angleDelta().y())
+            self.zoom(1.0015 ** event.angleDelta().y(), event.position())
         else:
             super().wheelEvent(event)
 
     def viewportEvent(self, event):
         if event.type() == QEvent.Type.NativeGesture \
                 and event.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
-            self.zoom(1 + event.value())
+            self.zoom(1 + event.value(), event.position())
             return True
         return super().viewportEvent(event)

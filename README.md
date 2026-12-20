@@ -39,7 +39,9 @@ controller becomes a chart. You need `spi_slave.sv` from that repository to simu
 - S, D or C, then click: place a state, decision or conditional output.
 - Drag from the dot on a block to another block: draw an arrow. Drop on empty space to create a block there.
 - Double-click or Return: edit the selected block. Delete removes the selection.
-- Pinch or Cmd+scroll: zoom. Cmd+0: fit the chart. Edit > Arrange Chart lays it out again.
+- Zoom: pinch, Cmd+scroll, Cmd+plus and Cmd+minus, or the buttons at the right of the toolbar. Cmd+0 fits the chart, Cmd+1 is actual size.
+- Pan: two-finger scroll, hold space and drag, drag with the middle button, or the Pan tool (H).
+- Edit > Arrange Chart lays the chart out again.
 
 ## Actions, one per line
 

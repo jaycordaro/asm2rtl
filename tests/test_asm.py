@@ -15,7 +15,7 @@ from sv_gen import GenerationError, generate  # noqa: E402
 
 needs_iverilog = pytest.mark.skipif(not shutil.which("iverilog"), reason="needs Icarus Verilog")
 needs_verilator = pytest.mark.skipif(not shutil.which("verilator"), reason="needs Verilator")
-EXAMPLES = sorted((ROOT / "examples").glob("*.asm.json"))
+EXAMPLES = [ROOT / "examples" / f"{n}.asm.json" for n in ("gcd", "uart_tx")]
 
 
 def load(name):

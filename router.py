@@ -6,6 +6,9 @@ GAP = 20            # how far an arrow runs straight out of, or into, a block
 LANE = 14           # spacing of the second lane beside a block
 CLEAR = 16          # closest an arrow may pass a block; leaves room for exit labels
 BEND, CROSS, OVERLAP, SIDE_ENTRY = 30, 25, 80, 50
+SMALL = 60          # up to this many blocks every arrow takes its cheapest path
+HASTE = 1.5         # in larger charts, how strongly a search prefers heading for its target
+PATIENCE = 4000     # in larger charts, grid points tried before a search gets more hurried
 STEP = {"bottom": (0, 1), "top": (0, -1), "left": (-1, 0), "right": (1, 0)}
 
 
@@ -45,10 +48,14 @@ def route_all(rects, links, exits=None):
         return abs(ax - bx) + abs(ay - by)
 
     used_nodes, used_segments, paths = {}, {}, {}
+    efforts = [(1, None)] if len(rects) <= SMALL else [(HASTE, PATIENCE), (4 * HASTE, 5 * PATIENCE)]
     for key, src, side, dst in sorted(links, key=length):
         entries = [s for s in ("top", "left", "right") if s == "top" or s not in exits.get(dst, ())]
-        nodes = _search(xs, ys, blocked, rects[src], side, rects[dst], entries, dst,
-                        used_nodes, used_segments)
+        for haste, limit in efforts:
+            nodes = _search(xs, ys, blocked, rects[src], side, rects[dst], entries, dst,
+                            used_nodes, used_segments, haste, limit)
+            if nodes:
+                break
         start, end_side = anchor(rects[src], side), "top"
         if nodes:
             nodes, end_side = nodes
@@ -64,7 +71,8 @@ def route_all(rects, links, exits=None):
     return paths
 
 
-def _search(xs, ys, blocked, src, side, dst, entries, dst_id, used_nodes, used_segments):
+def _search(xs, ys, blocked, src, side, dst, entries, dst_id, used_nodes, used_segments,
+            haste=1, limit=None):
     def index(point):
         return bisect_left(xs, point[0]), bisect_left(ys, point[1])
 
@@ -77,7 +85,7 @@ def _search(xs, ys, blocked, src, side, dst, entries, dst_id, used_nodes, used_s
 
     def estimate(n):
         x, y = xs[n[0]], ys[n[1]]
-        return min(abs(x - gx) + abs(y - gy) for gx, gy in goal_points)
+        return haste * min(abs(x - gx) + abs(y - gy) for gx, gy in goal_points)
 
     first = (start, STEP[side])
     best, came, done = {first: 0}, {}, set()
@@ -87,6 +95,8 @@ def _search(xs, ys, blocked, src, side, dst, entries, dst_id, used_nodes, used_s
         if here in done:
             continue
         done.add(here)
+        if limit and len(done) > limit:
+            return None
         node, heading = here
         if node == "goal":
             path, at = [], came[here]

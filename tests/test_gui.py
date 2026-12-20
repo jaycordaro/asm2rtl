@@ -1,6 +1,7 @@
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -8,11 +9,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import pytest  # noqa: E402
-from PyQt6.QtCore import QPointF, Qt  # noqa: E402
+from PyQt6.QtCore import QPoint, QPointF, Qt  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
+from PyQt6.QtGui import QWheelEvent  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMenu  # noqa: E402
 
-from asm_model import DECISION, OUTPUT, STATE  # noqa: E402
+from asm_model import DECISION, OUTPUT, STATE, Chart, Signal  # noqa: E402
 from asm2rtl import MainWindow  # noqa: E402
 
 LEFT = Qt.MouseButton.LeftButton
@@ -132,6 +134,35 @@ def test_files_and_pictures(win, tmp_path):
         assert win.write_picture(str(tmp_path / name)) and (tmp_path / name).stat().st_size > 2000
 
 
+def test_large_chart_opens_quickly(win):
+    """Hundreds of blocks spread far beyond the usual canvas."""
+    chart = Chart(module="large", signals=[Signal("go")])
+    count = 400
+    for i in range(count):
+        chart.add_block(DECISION if i % 2 else STATE, (i % 40) * 600, (i // 40) * 400,
+                        **({"cond": "go"} if i % 2 else {"name": f"S{i}"}))
+    ids = list(chart.blocks)
+    for i, bid in enumerate(ids):
+        nxt = ids[(i + 1) % count]
+        if i % 2:
+            chart.connect(bid, "true", nxt)
+            chart.connect(bid, "false", ids[(i * 7 + 1) // 2 * 2 % count])
+        else:
+            chart.connect(bid, "out", nxt)
+    start = time.perf_counter()
+    win.set_chart(chart, None)
+    assert time.perf_counter() - start < 20
+    scene = win.scene
+    assert scene.sceneRect().contains(scene.chart_rect())
+    before = {k: pts for k, (_, pts) in scene.routed.items()}
+    moved = ids[5]
+    scene.blocks[moved].setPos(scene.blocks[moved].pos() + QPointF(0, 60))
+    scene.route()
+    changed = {k for k, (_, pts) in scene.routed.items() if pts != before[k]}
+    touching = {(e.src, e.port) for e in chart.edges if moved in (e.src, e.dst)}
+    assert touching <= changed and len(changed) < 60
+
+
 def test_export_uses_the_latest_edit(win):
     win.open_path(ROOT / "examples" / "gcd.asm.json")
     win.module_panel.fields["module"].clear()
@@ -171,3 +202,63 @@ asm2rtl.main()
 """
     run = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60)
     assert run.returncode == 0, run.stderr
+
+
+def test_zoom_keeps_the_point_under_the_mouse(win):
+    win.open_path(ROOT / "examples" / "gcd.asm.json")
+    view, spot = win.view, QPointF(200, 150)
+    for delta in (120, 480, -960, 240):
+        before, scale = view.mapToScene(spot.toPoint()), view.transform().m11()
+        view.wheelEvent(QWheelEvent(spot, view.mapToGlobal(spot), QPoint(), QPoint(0, delta),
+                                    Qt.MouseButton.NoButton, Qt.KeyboardModifier.ControlModifier,
+                                    Qt.ScrollPhase.NoScrollPhase, False))
+        assert (view.transform().m11() > scale) == (delta > 0)
+        moved = view.mapFromScene(before) - spot.toPoint()
+        assert moved.manhattanLength() <= 4
+    assert win.zoom_button.text() == f"{100 * view.transform().m11():.0f}%"
+
+
+def test_zoom_works_from_a_tiny_fit_and_stops_at_the_limits(win):
+    a = place(win, "S", 0, 0)
+    win.scene.create(STATE, QPointF(90000, 0))
+    win.view.fit()
+    tiny = win.view.transform().m11()
+    assert tiny < win.view.MIN_ZOOM
+    win.view.zoom(1.25)
+    assert win.view.transform().m11() == pytest.approx(tiny * 1.25)
+    for _ in range(60):
+        win.view.zoom(1.25)
+    assert win.view.transform().m11() == pytest.approx(win.view.MAX_ZOOM)
+    for _ in range(60):
+        win.view.zoom(0.8)
+    assert win.view.transform().m11() == pytest.approx(win.view.MIN_ZOOM)
+    win.view.actual_size()
+    assert win.view.transform().m11() == pytest.approx(1) and a
+
+
+@pytest.mark.parametrize("how", ["tool", "space", "middle"])
+def test_pan_moves_the_view_and_not_the_blocks(win, how):
+    win.open_path(ROOT / "examples" / "gcd.asm.json")
+    view, block = win.view, next(iter(win.chart.blocks.values()))
+    start = at(win, block.x, block.y + 15)          # on a block, which must stay where it is
+    place_before, scene_before = (block.x, block.y), view.mapToScene(start)
+    view.setFocus()
+    if how == "tool":
+        QTest.keyClick(view, "H")
+        assert win.pan_action.isChecked()
+    elif how == "space":
+        QTest.keyPress(view, Qt.Key.Key_Space)
+    button = Qt.MouseButton.MiddleButton if how == "middle" else LEFT
+    end = start + QPoint(70, 45)
+    QTest.mousePress(view.viewport(), button, pos=start)
+    QTest.mouseMove(view.viewport(), end)
+    QTest.mouseRelease(view.viewport(), button, pos=end)
+    assert (view.mapFromScene(scene_before) - end).manhattanLength() <= 2
+    assert (block.x, block.y) == place_before and not win.is_modified()
+    if how == "space":
+        QTest.keyRelease(view, Qt.Key.Key_Space)
+    elif how == "tool":
+        QTest.keyClick(view, Qt.Key.Key_Escape)
+    assert not view.hand and not view.space and view.grabbed is None
+    drag(win, end, end + QPoint(60, 0))             # ordinary dragging is back
+    assert block.x > place_before[0]
