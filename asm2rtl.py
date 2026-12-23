@@ -933,8 +933,10 @@ class MainWindow(QMainWindow):
             if names:
                 self.import_paths(names)
 
-    def import_paths(self, paths, module=None):
-        """Convert a state machine from RTL and show it as a new, unsaved chart."""
+    def import_paths(self, paths, module=None, **options):
+        """Convert a state machine from RTL and show it as a new, unsaved chart.
+
+        options: defines, incdirs and params, as for rtl_read.load."""
         try:
             from rtl2asm import convert_module
             from rtl_read import load
@@ -943,13 +945,13 @@ class MainWindow(QMainWindow):
                                 "pip install pyslang")
             return
         try:
-            found, names = load(paths, module)
+            found, names = load(paths, module, **options)
             if module is None and len(names) > 1:
                 module, ok = QInputDialog.getItem(self, "Import Verilog", "Module to convert:", names,
                                                   names.index(found.name), False)
                 if not ok:
                     return
-                found, _ = load(paths, module)
+                found, _ = load(paths, module, **options)
             chart, notes = convert_module(found)
         except (OSError, ValueError) as err:
             QMessageBox.warning(self, "Cannot import", str(err))

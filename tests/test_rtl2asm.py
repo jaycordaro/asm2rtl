@@ -472,3 +472,77 @@ def test_command_line(tmp_path):
     assert "3 states" in run(cmd, tmp_path)
     again = subprocess.run(cmd, capture_output=True, text=True)
     assert again.returncode == 1 and "already exists" in again.stderr
+
+
+CONSTANTS = """package sizes; localparam int W = 8; localparam logic [3:0] START = 4'd11;
+  localparam int LOW = -3; endpackage
+module sized import sizes::*; #(parameter int N = 2, parameter int M = sizes::W / 4,
+                                parameter logic [3:0] FIRST = START) (
+    input logic clk, rst_n, go, input logic [W-1:0] a, input logic [sizes::W*N-1:0] b,
+    output logic [W*N-1:0] acc, output logic [M-1:0] low, output logic [3:0] cnt);
+  localparam int DEPTH = $clog2(N) + 1;
+  typedef enum logic [1:0] {IDLE, RUN, DONE} state_t;
+  state_t state;
+  logic signed [W-1:0] off;
+  logic [W-1:0] mem [W/2];
+  always_ff @(posedge clk or negedge rst_n)
+    if (!rst_n) begin state <= IDLE; acc <= '0; cnt <= START; off <= LOW; low <= '0;
+      for (int i = 0; i < W/2; i++) mem[i] <= '0; end
+    else case (state)
+      IDLE: if (go) begin state <= RUN; cnt <= FIRST; mem[a[1:0]] <= a; end
+      RUN: begin off <= off - 1'sd1; acc <= acc + b + mem[b[1:0]] + (W*N)'(off); cnt <= cnt - 1'b1;
+                 if (cnt == 0) state <= DONE; end
+      default: begin state <= IDLE; low <= M'(acc); end
+    endcase
+endmodule
+"""
+
+
+def test_package_constants_become_values(tmp_path):
+    path = tmp_path / "sized.sv"
+    path.write_text(CONSTANTS)
+    chart, _ = convert_files([path], module="sized")
+    signals = {s.name: s for s in chart.signals}
+    assert signals["a"].width == "8" and signals["b"].width == "8*N"
+    assert signals["cnt"].value == "4'd11" and signals["off"].value == "(-3)"
+    assert {p.name: p.value for p in chart.parameters if not p.local} == {
+        "N": "2", "M": "8 / 4", "FIRST": "4'd11"}
+
+
+@needs_iverilog
+@needs_verilator
+@pytest.mark.parametrize("n", [2, 3])
+def test_package_constants_and_parameter_values_match(tmp_path, n):
+    """The chart has the given parameter values as defaults, so it needs none where it is used."""
+    path = tmp_path / "sized.sv"
+    path.write_text(CONSTANTS)
+    chart, _ = convert_files([path], module="sized", params={"N": str(n)})
+    assert next(p.value for p in chart.parameters if p.name == "N") == str(n)
+    ports = port_list(chart, {"N": n, "M": 2})
+    original = CONSTANTS.replace("int N = 2", f"int N = {n}")
+    tb = comparison("sized", ports, "clk", "rst_n", True)
+    simulate(tmp_path, original + regenerate(chart) + tb, 1, verilator=True)
+
+
+def test_defines_and_include_folders(tmp_path):
+    (tmp_path / "inc").mkdir()
+    (tmp_path / "inc" / "w.svh").write_text("`define WIDTH 5\n")
+    path = tmp_path / "x.sv"
+    path.write_text('`include "w.svh"\n`ifdef GOOD\nmodule m(input clk, rst, input [`WIDTH-1:0] go, '
+                    "output reg q);\n localparam A = 1'd0, B = `CODE; reg state, nxt, r;\n" + SEQ +
+                    " always @* case (state) A: nxt = |go; B: nxt = A; endcase\n"
+                    " always @* q = state == B;\nendmodule\n`endif\n")
+    with pytest.raises(ConvertError):
+        convert_files([path])
+    with pytest.raises(ConvertError, match="not a fixed state"):
+        convert_files([path], defines=["GOOD", "CODE=1'd1"], incdirs=[tmp_path / "inc"])
+    path.write_text(path.read_text().replace("nxt = |go", "if (go) nxt = B; else nxt = A"))
+    chart, _ = convert_files([path], defines=["GOOD", "CODE=1'd1"], incdirs=[tmp_path / "inc"])
+    assert next(s.width for s in chart.signals if s.name == "go") == "5"
+
+
+def test_unknown_parameter_is_reported(tmp_path):
+    path = tmp_path / "sized.sv"
+    path.write_text(CONSTANTS)
+    with pytest.raises(ConvertError, match="no parameter 'Q'"):
+        convert_files([path], module="sized", params={"Q": "1"})

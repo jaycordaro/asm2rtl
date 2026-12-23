@@ -167,6 +167,8 @@ In the editor: File > Import Verilog. On the command line:
     rtl2asm.py pkg.sv design.sv --module ctrl --state cs -o ctrl.asm.json
 
 Include any packages the module uses. `--state` names the state register if the wrong one is picked.
+`-D NAME=VALUE` defines a macro, `-I DIR` adds an include folder and `-G NAME=VALUE` gives a parameter
+another value.
 
 It handles one, two and three process styles, enum, localparam, literal and one-hot states, and
 sync or async resets. Whatever does not depend on the state, or cannot be drawn (latches, instances,
@@ -182,6 +184,7 @@ Differences from the original module:
 
 - Ports are reordered: clock, reset, inputs, outputs. Connect instances by name.
 - A state code the original never names goes to the reset state.
+- In widths, parameter values and reset values, constants from a package are replaced by their values.
 - Power-up values of signals the chart drives are dropped; the reset sets them.
 - Comments inside the state machine are not kept.
 

@@ -10,6 +10,8 @@ from pathlib import Path
 import pyslang
 from pyslang import ast, parsing, syntax
 
+from asm_model import KEYWORDS
+
 
 class ConvertError(ValueError):
     """The module cannot be turned into a chart; the message says why."""
@@ -414,21 +416,28 @@ class Driver:
         self.targets, self.reads = targets_of(self.body), reads_of(self.body)
 
 
-def load(paths, module=None):
-    """Parse files and return (Module, names of all modules found)."""
+def load(paths, module=None, defines=(), incdirs=(), params=None):
+    """Parse files and return (Module, names of all modules found).
+
+    defines are NAME or NAME=VALUE; params gives parameters other values, as {name: SystemVerilog text}.
+    """
+    options = parsing.PreprocessorOptions()
+    options.predefines = [d if "=" in d else d + "=1" for d in defines]
+    options.additionalIncludePaths = [str(d) for d in incdirs]
+    sources, bag = pyslang.SourceManager(), pyslang.Bag([options])
     trees = []
     for p in paths:
         if not Path(p).is_file():
             raise ConvertError(f"{p} does not exist")
-        trees.append(syntax.SyntaxTree.fromFile(str(p)))
-    return load_trees(trees, module)
+        trees.append(syntax.SyntaxTree.fromFile(str(p), sources, bag))
+    return load_trees(trees, module, params)
 
 
 def load_text(text, module=None):
     return load_trees([syntax.SyntaxTree.fromText(text)], module)
 
 
-def load_trees(trees, module):
+def load_trees(trees, module, params=None):
     for t in trees:
         errors = [d for d in t.diagnostics if d.isError()]
         if errors:
@@ -449,13 +458,14 @@ def load_trees(trees, module):
         raise ConvertError(f"There is no module '{module}'; found {', '.join(found)}")
     options = ast.CompilationOptions()
     options.topModules = {module}
+    options.paramOverrides = [f"{name}={value}" for name, value in (params or {}).items()]
     compilation = ast.Compilation(pyslang.Bag([options]))
     for t in trees:
         compilation.addSyntaxTree(t)
     tops = [i for i in compilation.getRoot().topInstances if i.name == module]
     if not tops:
         raise ConvertError(f"Module '{module}' cannot be elaborated")
-    result = Module(module, Node(found[module]), tops[0].body)
+    result = Module(module, Node(found[module]), tops[0].body, params)
     result.keep = (compilation, trees)      # slang objects refer into these
     return result, list(found)
 
@@ -469,7 +479,7 @@ def _most_state_like(found):
 
 
 class Module:
-    def __init__(self, name, node, body):
+    def __init__(self, name, node, body, params=None):
         self.name, self.body = name, body
         self.header = node.child("ModuleHeader")
         self.members = [k for k in node.nodes if k.cls not in ("ModuleHeader", "NamedBlockClause")]
@@ -486,6 +496,19 @@ class Module:
         missing = [p for p in self.port_order if p not in self.decls]
         if missing:
             raise ConvertError(f"Port '{missing[0]}' has no declaration")
+        self._set_parameters(params or {})
+        for d in self.decls.values():
+            d.width, d.array = d.width and self.settle(d.width), self.settle(d.array)
+
+    def _set_parameters(self, values):
+        known = {p[0] for p in self.params if not p[3]}
+        for name in values:
+            if name not in known:
+                raise ConvertError(f"Module '{self.name}' has no parameter '{name}'")
+        self.params = [(name, values.get(name, text) if not local else text, kind, local, member)
+                       for name, text, kind, local, member in self.params]
+        self.params = [(name, text if local else self.settle(text), kind, local, member)
+                       for name, text, kind, local, member in self.params]
 
     # ---- names and types
     def const(self, name):
@@ -499,6 +522,24 @@ class Module:
                     result = None
             self._consts[name] = result
         return self._consts[name]
+
+    def settle(self, text):
+        """Replace constants that are not parameters of this module, such as a package's, by
+        their values. A chart can only refer to its own parameters."""
+        mine = {p[0] for p in self.params}
+
+        def value(m):
+            name = re.sub(r"\s", "", m[0])
+            known = None if name in mine or name in KEYWORDS else self.const(name)
+            if known is None:
+                return m[0]
+            number, width = known
+            signed = self.body.lookupName(name).type.isSigned
+            if signed and width == 32:
+                return str(number) if number >= 0 else f"({number})"
+            size = f"{width}'{'s' if signed else ''}d"
+            return f"{size}{number}" if number >= 0 else f"(-{size}{-number})"
+        return re.sub(r"(?<![\w$'`.:])[A-Za-z_]\w*(?:\s*::\s*\w+)?", value, text)
 
     def sem_type(self, name):
         sym = self.body.find(name) or self.body.lookupName(name)
@@ -534,7 +575,7 @@ class Module:
         return None
 
     def _foreign_type(self, name):
-        """A vector type from a package: only its size at the default parameters is available."""
+        """A vector type from a package: only its size at the current parameter values is available."""
         sym = self.body.lookupName(name)
         try:
             t = sym.type.canonicalType if sym.kind != ast.SymbolKind.TypeAlias \

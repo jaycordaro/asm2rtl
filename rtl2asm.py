@@ -1096,6 +1096,7 @@ class Fsm:
                 value = self.reset_values[name]
             elif driven and name in self.defaults:
                 value = self.default_text(self.defaults[name])
+            value = self.m.settle(value)
             chart.signals.append(Signal(self.rename.get(name, name), d.direction, d.width, d.signed,
                                         value, d.array, d.direction == "output" and not driven))
             if driven and d.initial:
@@ -1167,7 +1168,7 @@ class Fsm:
                 if plain[0] != "1":
                     text += f" {plain[0]}" if plain[0][0] == "[" else f" [({plain[0]})-1:0]"
             else:
-                text = kind.text
+                text = self.m.settle(kind.text)
             chart.parameters.append(Parameter(name, value, text, local))
 
     # ---- logic that stays as code
@@ -1505,8 +1506,9 @@ def convert_module(m, state=None):
     raise ConvertError(str(first_error))
 
 
-def convert_files(paths, module=None, state=None):
-    return convert_module(load(paths, module)[0], state)
+def convert_files(paths, module=None, state=None, **options):
+    """options: defines, incdirs and params, as for rtl_read.load."""
+    return convert_module(load(paths, module, **options)[0], state)
 
 
 def convert_text(text, module=None, state=None):
@@ -1520,9 +1522,19 @@ def main():
     ap.add_argument("-m", "--module", help="module to convert")
     ap.add_argument("-s", "--state", help="state register, if it is not found automatically")
     ap.add_argument("-o", "--output", help="chart to write (default: <module>.asm.json)")
+    ap.add_argument("-D", dest="defines", action="append", default=[], metavar="NAME[=VALUE]",
+                    help="define a macro")
+    ap.add_argument("-I", dest="incdirs", action="append", default=[], metavar="DIR",
+                    help="search DIR for `include files")
+    ap.add_argument("-G", dest="params", action="append", default=[], metavar="NAME=VALUE",
+                    help="give a parameter another value")
     args = ap.parse_args()
+    if not all("=" in p for p in args.params):
+        ap.error("-G needs NAME=VALUE")
     try:
-        chart, notes = convert_files(args.files, args.module, args.state)
+        chart, notes = convert_files(args.files, args.module, args.state, defines=args.defines,
+                                     incdirs=args.incdirs,
+                                     params=dict(p.split("=", 1) for p in args.params))
         out = Path(args.output or Path(args.files[-1]).parent / f"{chart.module}.asm.json")
         if not args.output and out.exists():
             raise ConvertError(f"{out} already exists; use -o to choose where to write")
