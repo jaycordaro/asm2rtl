@@ -1,9 +1,10 @@
 # asm2rtl and rtl2asm
 
-Draw an algorithmic state machine (ASM) chart in **asm2rtl** and watch the SystemVerilog
-update as you edit. Switch to a state graph to review transitions, or export a Python
-model to check the outputs one clock cycle at a time. **rtl2asm** imports an existing
-Verilog or SystemVerilog controller into the same editor.
+**asm2rtl** creates SystemVerilog output from algorithmic state machine charts or finite 
+state machine charts that you draw.  It also supports Python export.
+**rtl2asm** imports an existing state machine written in Verilog or SystemVerilog and 
+converts it to and ASM or FSM diagram.  Useful for learning and understanding complex state machines
+or documenting state machines in architecture documents.
 
 [Quick start](#quick-start) · [Command-line guide](docs/command-line.md) ·
 [Drawing](#drawing) · [Python](#python) · [RTL import and limitations](#rtl2asm)
