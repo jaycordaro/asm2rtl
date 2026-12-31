@@ -1,47 +1,75 @@
 # asm2rtl and rtl2asm
 
-**asm2rtl** is an editor for algorithmic state machine (ASM) charts that writes SystemVerilog as you
-draw. **rtl2asm** goes the other way: it turns a Verilog or SystemVerilog state machine into a chart.  This software was mostly vibe coded with Claude.  
+Draw an algorithmic state machine (ASM) chart in **asm2rtl** and watch the SystemVerilog
+update as you edit. Switch to a state graph to review transitions, or export a Python
+model to check the outputs one clock cycle at a time. **rtl2asm** imports an existing
+Verilog or SystemVerilog controller into the same editor.
+
+[Quick start](#quick-start) · [Command-line guide](docs/command-line.md) ·
+[Drawing](#drawing) · [Python](#python) · [RTL import and limitations](#rtl2asm)
 
 ![A GCD machine drawn in asm2rtl](docs/gcd.png)
 
 ## Install
 
-Needs Python 3.12 or later (tested with 3.14 on macOS).
+Use Python 3.12 or later (tested with 3.14 on macOS). From a macOS or Linux shell:
 
-    git clone https://github.com/jaycordaro/asm2rtl.git
-    cd asm2rtl
-    python3 -m venv .venv && source .venv/bin/activate
-    pip install -r requirements.txt
+```sh
+git clone https://github.com/jaycordaro/asm2rtl.git
+cd asm2rtl
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+```
 
-## Run
+Run the commands below from the repository root. In a new shell, activate the
+environment again with `. .venv/bin/activate`.
 
-    python asm2rtl.py                                 # open the editor
-    python asm2rtl.py examples/gcd.asm.json           # open a chart
-    python asm2rtl.py examples/traffic_light.sv       # open RTL as a chart
-    python rtl2asm.py design.sv                       # RTL to <module>.asm.json
-    python sv_gen.py chart.asm.json > chart.sv        # chart to RTL without the editor
-    python py2asm.py examples/fir.py                  # Python function to <function>.asm.json
-    python asm2py.py chart.asm.json > model.py        # chart to a clock-accurate Python model
-    python py2dp.py examples/mac.py --chart c.asm.json  # Python class to the chart's data plane
+## Quick start
+
+```sh
+python asm2rtl.py examples/gcd.asm.json
+```
+
+1. In **ASM**, start at `S_IDLE`. When `start` is high, the two assignments below
+   the decision load the operands together at the next clock edge.
+2. Switch to **FSM** and select `S_CALC`. Follow the transitions that swap or
+   subtract the operands. Each trip back to `S_CALC` takes one cycle. When
+   `b == 0`, the machine enters `S_DONE` and presents the result with `done`.
+3. Use **File > Save As** to save an editable `.asm.json` copy. Use
+   **File > Export SystemVerilog** to write a `.sv` file. If you have Verilator
+   on your path, **Code > Check with Verilator** checks the generated RTL.
+
+Run `python asm2rtl.py` for a blank chart or `python asm2rtl.py examples/traffic_light.sv`
+to open an existing controller. To work without the editor, follow the
+[command-line guide](docs/command-line.md) to generate RTL, simulate GCD(48, 36),
+or convert between RTL, charts, state graphs and Python.
 
 ## Examples
 
 | File | What it is |
 |---|---|
-| `examples/gcd.asm.json` | chart: greatest common divisor by subtraction |
-| `examples/uart_tx.asm.json` | chart: UART transmitter |
-| `examples/gcd.py` | Python: the same GCD as an algorithm |
-| `examples/fir.py` | Python: 8-tap fixed-point filter with one multiplier |
-| `examples/mac.py` | Python: multiply-accumulate as a data plane |
-| `examples/mac_burst.asm.json` | chart that runs the multiply-accumulate data plane for `length` cycles |
-| `examples/traffic_light.sv` | RTL: traffic light with a side-road sensor |
-| `examples/spi_regs.sv` | RTL: four registers behind [spi_slave_simple](https://github.com/jaycordaro/spi_slave_simple) |
+| [`examples/gcd.asm.json`](examples/gcd.asm.json) | chart: greatest common divisor by subtraction |
+| [`examples/uart_tx.asm.json`](examples/uart_tx.asm.json) | chart: UART transmitter |
+| [`examples/gcd.py`](examples/gcd.py) | Python: the same GCD as an algorithm |
+| [`examples/fir.py`](examples/fir.py) | Python: 8-tap fixed-point filter with one multiplier |
+| [`examples/mac.py`](examples/mac.py) | Python: multiply-accumulate as a data plane |
+| [`examples/mac_burst.asm.json`](examples/mac_burst.asm.json) | chart that runs the multiply-accumulate data plane for `length` cycles |
+| [`examples/traffic_light.sv`](examples/traffic_light.sv) | RTL: traffic light with a side-road sensor |
+| [`examples/spi_regs.sv`](examples/spi_regs.sv) | RTL: four registers behind [spi_slave_simple](https://github.com/jaycordaro/spi_slave_simple) |
 
 `spi_regs.sv` shows an instance being carried along: the SPI slave stays in Other logic while the
 controller becomes a chart. You need `spi_slave.sv` from that repository to simulate it.
 
 ## Drawing
+
+Read a chart from one state to the next. The current state's actions run first.
+Follow each decision and apply the conditional outputs on the selected path.
+All of this happens in one cycle, even if the path crosses several boxes.
+
+If the SystemVerilog preview shows errors, check that one state is marked **Reset state**,
+every exit is connected and every loop passes through a state. Declare inputs, outputs
+and internal signals in **Signals**.
 
 - S, D or C, then click: place a state, decision or conditional output.
 - Drag from the dot on a block to another block: draw an arrow. Drop on empty space to create a block there.
@@ -74,12 +102,8 @@ same machine: edit either one, and the other and the SystemVerilog follow. RTL t
 - A decision that reads a combinational output set by a conditional output before it cannot be shown as a transition;
   the graph then says where.
 
-File > Export State Machine writes a `.fsm.json` file with everything of the module, and File > Open reads it. Without the editor:
-
-    python asm_fsm.py design.sv                       # RTL to <module>.fsm.json
-    python asm_fsm.py design.sv --list                # print the transitions
-    python asm_fsm.py chart.asm.json -o m.fsm.json    # ASM to FSM
-    python asm_fsm.py m.fsm.json -o chart.asm.json    # FSM to ASM, or to .sv
+File > Export State Machine writes a `.fsm.json` file with everything of the module, and File > Open reads it. See
+[listing and converting transitions](docs/command-line.md#inspect-a-controller) for the command-line equivalent.
 
 ## Control plane and data plane
 
@@ -154,13 +178,11 @@ Such a chart can start as a Python function, and any chart can be turned into a 
 - The file is read, never run.
 
 **Chart to Python** (File > Export Python Model, or `asm2py.py`) writes a class that behaves like the
-generated SystemVerilog in every clock cycle:
+generated SystemVerilog in every clock cycle.
 
-    m = Gcd()
-    out = m.tick(start=1, a_in=48, b_in=36)
-    while not out.done:
-        out = m.tick(start=0)
-    print(out.result)
+Each `tick()` applies inputs, samples outputs and then clocks the registers. Omitted inputs
+keep their previous values, so explicitly lower `start` after a one-cycle pulse.
+The [runnable GCD example](docs/command-line.md#simulate-a-chart) shows when to read `result`.
 
 It needs no packages. It has no X or Z: what is undefined in hardware is 0. Charts with instances or packages
 cannot be exported. The model is for simulation; `py2asm.py` does not read it back. The model covers the
@@ -190,7 +212,7 @@ data plane too.
 
 In the editor: File > Import Verilog. On the command line:
 
-    rtl2asm.py pkg.sv design.sv --module ctrl --state cs -o ctrl.asm.json
+    python rtl2asm.py pkg.sv design.sv --module ctrl --state cs -o ctrl.asm.json
 
 Include any packages the module uses. `--state` names the state register if the wrong one is picked.
 `-D NAME=VALUE` defines a macro, `-I DIR` adds an include folder and `-G NAME=VALUE` gives a parameter
@@ -222,7 +244,7 @@ one rate, and no arrays, fractions or floating point.
 
 ## Tests
 
-    pip install -r requirements-dev.txt
+    python -m pip install -r requirements-dev.txt
     python -m pytest tests
 
 Most tests convert a design to a chart and back, then simulate both versions side by side. The Python
@@ -230,6 +252,10 @@ tests do the same with random programs: the function, the model and the SystemVe
 State machines are converted both ways and have to behave the same, and random ones are checked against an
 interpreter. Random data planes are checked against a simulator written from the block definitions. Those
 need Icarus Verilog and Verilator, and are skipped without them.
+
+## Project background
+
+Most of this software was written with Claude.
 
 ## License
 
