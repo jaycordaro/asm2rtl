@@ -276,6 +276,94 @@ def test_data_plane_from_python(win, monkeypatch):
     assert len(win.chart.blocks) == states and not shown
 
 
+def test_state_graph_editing(win, tmp_path, app, monkeypatch):
+    """Draw a machine as a state graph; the chart and the code follow, and undo works."""
+    win.show_form(1)
+    app.processEvents()
+    graph, view, vp = win.fsm_scene, win.fsm_view, win.fsm_view.viewport()
+    said = []
+    monkeypatch.setattr("asm2rtl.QMessageBox.warning", lambda *a: said.append(a[2]))
+    for name, x in (("IDLE", -120), ("RUN", 120)):
+        QTest.mouseDClick(vp, LEFT, pos=view.mapFromScene(QPointF(x, 0)))
+        app.processEvents()
+        win.fsm_panel.name.selectAll()
+        QTest.keyClicks(win.fsm_panel.name, name)
+    ids = {b.name: b.id for b in win.chart.states()}
+    assert set(ids) == {"IDLE", "RUN"} and win.chart.reset_state == ids["IDLE"]
+
+    def pull(src, dst, condition):
+        monkeypatch.setattr("asm2rtl.QInputDialog.getText", lambda *a: (condition, True))
+        a, b = graph.states[ids[src]], graph.states[ids[dst]]
+        QTest.mousePress(vp, LEFT, pos=view.mapFromScene(a.pos() + a.dot()))
+        QTest.mouseMove(vp, view.mapFromScene(b.pos()))
+        QTest.mouseRelease(vp, LEFT, pos=view.mapFromScene(b.pos()))
+        app.processEvents()
+    pull("IDLE", "RUN", "go")
+    pull("RUN", "IDLE", "")
+    win.signal_panel.declare_missing()
+    win.refresh_code()
+    assert win.code and "if (go) begin" in win.code and not said
+    pull("RUN", "RUN", "")                      # IDLE takes every case already
+    assert len(said) == 1 and "never go to IDLE" in said[0]
+
+    graph.clearSelection()
+    graph.states[ids["RUN"]].setSelected(True)
+    table = win.fsm_panel.table
+    assert table.rowCount() == 1 and table.cellWidget(0, 0).currentText() == "IDLE"
+    table.item(0, 1).setText("stop &&")         # refused: the chart stays as it is
+    app.processEvents()
+    assert "missing value" in win.fsm_panel.note.text() and [b.cond for b in win.chart.blocks.values() if b.cond] == ["go"]
+    table.item(0, 1).setText("stop")
+    app.processEvents()
+    assert sorted(b.cond for b in win.chart.blocks.values() if b.cond) == ["go", "stop"]
+    win.step_history(-1)
+    assert [b.cond for b in win.chart.blocks.values() if b.cond] == ["go"] and win.as_fsm
+    win.step_history(1)
+
+    arrow = next(a for a in graph.arrows if a.src == ids["RUN"])
+    graph.clearSelection()
+    arrow.setSelected(True)
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert [b.cond for b in win.chart.blocks.values() if b.cond] == ["go"]
+    graph.clearSelection()
+    graph.states[ids["RUN"]].setSelected(True)
+    QTest.keyClick(view, Qt.Key.Key_Delete)
+    assert [b.name for b in win.chart.states()] == ["IDLE"] and len(win.chart.blocks) == 1
+
+    win.show_form(0)
+    assert win.control.currentWidget() is win.view and win.tools[STATE].isEnabled()
+
+
+def test_state_graph_of_files(win, tmp_path, app, monkeypatch):
+    """RTL to state graph, saved as a state machine and opened again; pictures and moved states."""
+    win.open_path(ROOT / "examples" / "traffic_light.sv")
+    win.show_form(1)
+    before = win.code
+    assert len(win.fsm_scene.states) == 4 and before
+    item = next(iter(win.fsm_scene.states.values()))
+    vp, view = win.fsm_view.viewport(), win.fsm_view
+    start = view.mapFromScene(item.pos())
+    QTest.mousePress(vp, LEFT, pos=start)
+    for k in (10, 30, 50):
+        QTest.mouseMove(vp, start + QPoint(0, k))
+    QTest.mouseRelease(vp, LEFT, pos=start + QPoint(0, 50))
+    places = win.chart.fsm_places
+    assert len(places) == 4
+    win.refresh_code()
+    assert win.code == before                   # where states are drawn is not in the code
+    path = tmp_path / "t.fsm.json"
+    monkeypatch.setattr("asm2rtl.QFileDialog.getSaveFileName", lambda *a: (str(path), ""))
+    win.export_fsm()
+    for name in ("g.png", "g.svg"):
+        assert win.write_picture(str(tmp_path / name)) and (tmp_path / name).stat().st_size > 2000
+    win.saved = win.history[win.position]
+    win.open_path(path)
+    assert win.as_fsm and list(win.chart.fsm_places.values()) == list(places.values())
+    assert "module traffic_light" in win.code
+    win.arrange_chart()
+    assert win.chart.fsm_places == {}
+
+
 def test_quitting_with_a_block_selected_does_not_crash(tmp_path):
     script = f"""
 import sys; sys.path.insert(0, {str(ROOT)!r})

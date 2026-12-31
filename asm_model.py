@@ -159,6 +159,7 @@ class Chart:
     signals: list[Signal] = field(default_factory=list)
     parameters: list[Parameter] = field(default_factory=list)
     data_plane: DataPlane | None = None     # optional Simulink-style datapath beside the chart
+    fsm_places: dict = field(default_factory=dict)  # str(state block id) -> [x, y] in the state graph
 
     # ---- editing
     def add_block(self, kind, x=0, y=0, **kw):
@@ -230,6 +231,9 @@ class Chart:
             data["data_plane"] = self.data_plane.to_data()
         else:
             del data["data_plane"]          # files without one stay as they were
+        data["fsm_places"] = {k: v for k, v in self.fsm_places.items() if int(k) in self.blocks}
+        if not data["fsm_places"]:
+            del data["fsm_places"]
         return json.dumps({"format": FORMAT, "version": VERSION, **data}, indent=1)
 
     @classmethod

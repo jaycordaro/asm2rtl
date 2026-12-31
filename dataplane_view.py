@@ -460,6 +460,7 @@ class DataScene(QGraphicsScene):
 
 class DataView(QGraphicsView):
     MIN_ZOOM, MAX_ZOOM = 0.2, 4.0
+    zoomed = pyqtSignal(float)
 
     def __init__(self, scene):
         super().__init__(scene)
@@ -473,17 +474,23 @@ class DataView(QGraphicsView):
         now = self.transform().m11()
         factor = min(max(now * factor, self.MIN_ZOOM), self.MAX_ZOOM) / now
         self.scale(factor, factor)
+        self.zoomed.emit(self.transform().m11())
+
+    def actual_size(self):
+        self.zoom(1 / self.transform().m11())
 
     def fit(self):
         rect = self.scene().itemsBoundingRect()
         if rect.isEmpty():
             self.resetTransform()
+            self.zoomed.emit(1.0)
             return
         self.fitInView(rect.adjusted(-40, -40, 40, 40), Qt.AspectRatioMode.KeepAspectRatio)
         if self.transform().m11() > 1.5:
             self.resetTransform()
             self.scale(1.5, 1.5)
             self.centerOn(rect.center())
+        self.zoomed.emit(self.transform().m11())
 
     def wheelEvent(self, event):
         if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):

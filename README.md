@@ -55,6 +55,32 @@ controller becomes a chart. You need `spi_slave.sv` from that repository to simu
   change when it is resized. File > Export Picture can save every page as a PDF, on letter paper.
 - Edit > Arrange Chart lays the chart out again.
 
+## State graph (FSM) and ASM chart
+
+**FSM** and **ASM** in the toolbar show the control plane as a state graph or as an ASM chart. Both are the
+same machine: edit either one, and the other and the SystemVerilog follow. RTL that is imported can be seen both ways.
+
+![The GCD machine as a state graph](docs/fsm.png)
+
+- Double-click empty space: add a state. Drag from the dot on a state to another one, or to itself: add a
+  transition. Delete removes the selection. Edit > Arrange Chart places the states again.
+- Arrows say `condition / actions`. Select a state to edit its name, its actions and the table of its transitions.
+- Transitions are tried from the top and the first that holds is taken; if none does, the state stays. The table then
+  shows them with their full conditions, so each arrow can be read on its own.
+- **(do only)** rows run their actions wherever the state goes next. A chart with many independent
+  decisions in one state is shown with them, because every combination would be an arrow otherwise.
+- Editing a state here draws its decisions and output boxes again; other states keep theirs. The behavior of the
+  chart is kept, but not comments in boxes that are drawn again.
+- A decision that reads a combinational output set by a conditional output before it cannot be shown as a transition;
+  the graph then says where.
+
+File > Export State Machine writes a `.fsm.json` file with everything of the module, and File > Open reads it. Without the editor:
+
+    python asm_fsm.py design.sv                       # RTL to <module>.fsm.json
+    python asm_fsm.py design.sv --list                # print the transitions
+    python asm_fsm.py chart.asm.json -o m.fsm.json    # ASM to FSM
+    python asm_fsm.py m.fsm.json -o chart.asm.json    # FSM to ASM, or to .sv
+
 ## Control plane and data plane
 
 The chart is the **control plane**. The **Data plane** tab beside it holds an optional block diagram in
@@ -201,7 +227,8 @@ one rate, and no arrays, fractions or floating point.
 
 Most tests convert a design to a chart and back, then simulate both versions side by side. The Python
 tests do the same with random programs: the function, the model and the SystemVerilog have to agree.
-Random data planes are checked against a simulator written from the block definitions. Those
+State machines are converted both ways and have to behave the same, and random ones are checked against an
+interpreter. Random data planes are checked against a simulator written from the block definitions. Those
 need Icarus Verilog and Verilator, and are skipped without them.
 
 ## License

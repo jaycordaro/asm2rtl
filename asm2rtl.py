@@ -28,6 +28,9 @@ from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboB
 from asm_model import (DataPlane, DECISION, DIRECTIONS, ENCODINGS, KEYWORDS, OUTPUT, STATE, Chart, Parameter,
                        Signal, undeclared, validate)
 from canvas import BAD, FILL, INK, KIND_NAMES, OPEN, ChartScene, ChartView, mono
+from asm_fsm import (Fsm, FsmError, Transition, from_chart, moves_of, never_taken, remove_state, set_moves,
+                     settle, to_chart)
+from fsm_view import FsmPanel, FsmScene, FsmView
 from layout import arrange
 from pages import PAPER, shaped
 from py2asm import convert_text, function_names
@@ -39,6 +42,8 @@ from sv_gen import generate
 
 EXAMPLES = Path(__file__).resolve().parent / "examples"
 FILTER = "ASM chart (*.asm.json)"
+FSM_FILTER = "State machine (*.fsm.json)"
+OPEN_FILTER = "Charts and state machines (*.asm.json *.fsm.json)"
 RTL_FILTER = "Verilog (*.sv *.v *.svh *.vh)"
 PYTHON_FILTER = "Python (*.py)"
 ACTION_HELP = ("One action per line:\n"
@@ -451,6 +456,10 @@ class MainWindow(QMainWindow):
         self.block_stack = QStackedWidget()
         self.block_stack.addWidget(self.block_panel)
         self.block_stack.addWidget(self.data_panel)
+        self.fsm_scene = FsmScene()
+        self.fsm_view = FsmView(self.fsm_scene)
+        self.fsm_panel = FsmPanel()
+        self.block_stack.addWidget(self.fsm_panel)
         self.analysis = None
         self.tabs = QTabWidget()
         for panel, name in ((self.block_stack, "Block"), (self.signal_panel, "Signals"),
@@ -465,7 +474,10 @@ class MainWindow(QMainWindow):
         self.problem_list.itemClicked.connect(self.go_to_problem)
 
         self.planes = QTabWidget()
-        self.planes.addTab(self.view, "Control plane")
+        self.control = QStackedWidget()         # the control plane as ASM chart or as state graph
+        self.control.addWidget(self.view)
+        self.control.addWidget(self.fsm_view)
+        self.planes.addTab(self.control, "Control plane")
         self.planes.addTab(self.data_pane, "Data plane")
         self.planes.currentChanged.connect(self.plane_changed)
         left = QSplitter(Qt.Orientation.Vertical)
@@ -494,6 +506,15 @@ class MainWindow(QMainWindow):
         self.data_scene.edited.connect(self.data_edited)
         self.data_scene.selection.connect(self.data_selected)
         self.data_panel.changed.connect(self.data_param_changed)
+        self.fsm_scene.picked.connect(self.fsm_selected)
+        self.fsm_scene.linked.connect(self.fsm_link)
+        self.fsm_scene.moved.connect(self.commit)
+        self.fsm_scene.wanted.connect(self.fsm_add_state)
+        self.fsm_scene.removal.connect(self.fsm_delete)
+        self.fsm_panel.renamed.connect(lambda t: self.fsm_set("name", t))
+        self.fsm_panel.acted.connect(lambda t: self.fsm_set("actions", t))
+        self.fsm_panel.reset_wanted.connect(self.fsm_reset)
+        self.fsm_panel.moved.connect(self.fsm_moves)
         self._build_actions()
         self.shape_timer = QTimer(self, singleShot=True, interval=150)
         self.shape_timer.timeout.connect(self.reshape_pages)
@@ -537,6 +558,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         export = self._action(m, "Export SystemVerilog…", self.export_sv, "Ctrl+E")
         self._action(m, "Export Python Model…", self.export_python)
+        self._action(m, "Export State Machine…", self.export_fsm)
         self._action(m, "Export Picture…", self.export_picture, "Ctrl+Shift+E")
         m.addSeparator()
         self._action(m, "Quit", self.close, key.Quit).setMenuRole(QAction.MenuRole.QuitRole)
@@ -546,18 +568,30 @@ class MainWindow(QMainWindow):
         self.redo_action = self._action(m, "Redo", lambda: self.step_history(1), key.Redo)
         m.addSeparator()
         self.arrange_action = self._action(m, "Arrange Chart", self.arrange_chart)
-        self._action(m, "Duplicate", self.scene.duplicate_selected, "Ctrl+D")
-        self._action(m, "Delete", self.scene.delete_selected)
+        self.duplicate_action = self._action(m, "Duplicate", self.scene.duplicate_selected, "Ctrl+D")
+        self._action(m, "Delete", lambda: self.front().scene().delete_selected())
         for k in ("Delete", "Backspace"):       # only while the canvas has the keyboard
             QShortcut(QKeySequence(k), self.view, self.scene.delete_selected,
                       context=Qt.ShortcutContext.WidgetShortcut)
 
         m = bar.addMenu("View")
-        zoom_in = self._action(m, "Zoom In", lambda: self.view.zoom(1.25))
+        zoom_in = self._action(m, "Zoom In", lambda: self.front().zoom(1.25))
         zoom_in.setShortcuts([QKeySequence("Ctrl++"), QKeySequence("Ctrl+=")])
-        zoom_out = self._action(m, "Zoom Out", lambda: self.view.zoom(0.8), "Ctrl+-")
-        self._action(m, "Actual Size", self.view.actual_size, "Ctrl+1")
+        zoom_out = self._action(m, "Zoom Out", lambda: self.front().zoom(0.8), "Ctrl+-")
+        self._action(m, "Actual Size", lambda: self.front().actual_size(), "Ctrl+1")
         fit = self._action(m, "Fit", self.fit, "Ctrl+0")
+        m.addSeparator()
+        self.form_group = QActionGroup(self)
+        self.forms = []
+        for text, name, keys in (("ASM", "Control Plane as ASM Chart", "Ctrl+Shift+A"),
+                                 ("FSM", "Control Plane as State Graph", "Ctrl+Shift+F")):
+            action = QAction(name, self, checkable=True, shortcut=keys, iconText=text)
+            action.setToolTip(name)
+            action.triggered.connect(lambda _, n=len(self.forms): self.show_form(n))
+            self.form_group.addAction(action)
+            m.addAction(action)
+            self.forms.append(action)
+        self.forms[0].setChecked(True)
         m.addSeparator()
         self.page_action = QAction("Page View", self, checkable=True, shortcut="Ctrl+Shift+P")
         self.page_action.toggled.connect(self.set_page_view)
@@ -616,15 +650,175 @@ class MainWindow(QMainWindow):
         tools.insertAction(self.page_tools[1], before)
         tools.addAction(after)
         tools.addSeparator()
+        for action in reversed(self.forms):
+            tools.addAction(action)
+        tools.addSeparator()
         tools.addAction(self.pan_action)
         self.zoom_button = QToolButton(text="100%", toolTip="Actual size")
         self.zoom_button.setMinimumWidth(56)
-        self.zoom_button.clicked.connect(self.view.actual_size)
-        self.view.zoomed.connect(lambda z: self.zoom_button.setText(f"{100 * z:.0f}%"))
+        self.zoom_button.clicked.connect(lambda: self.front().actual_size())
+        for view in (self.view, self.fsm_view, self.data_pane.view):
+            view.zoomed.connect(lambda _: self.show_zoom())
         tools.addAction(zoom_out)
         tools.addWidget(self.zoom_button)
         tools.addAction(zoom_in)
         tools.addAction(fit)
+
+    def front(self):
+        """The view that is on top: the chart, the state graph or the data plane."""
+        return self.data_pane.view if self.planes.currentIndex() == 1 else self.control.currentWidget()
+
+    def show_zoom(self):
+        self.zoom_button.setText(f"{100 * self.front().transform().m11():.0f}%")
+
+    # ---- the control plane as a state graph
+    @property
+    def as_fsm(self):
+        return self.control.currentIndex() == 1
+
+    def show_form(self, n):
+        """Show the control plane as ASM chart (0) or state graph (1)."""
+        self.planes.setCurrentIndex(0)
+        if n:
+            self.page_action.setChecked(False)
+            self.set_tool(None)
+        self.control.setCurrentIndex(n)
+        self.forms[n].setChecked(True)
+        self.update_forms()
+        if n:
+            self.fsm_refresh(next((b.id for b in self.scene.selected_blocks() if b.kind == STATE), None))
+            QApplication.processEvents()        # the view needs its size to fit the graph
+            self.fsm_view.fit()
+        else:
+            self.fit()
+            self.selection_changed()
+        self.front().setFocus()
+        self.show_zoom()
+
+    def update_forms(self):
+        """Decisions, output boxes and pages are only for the chart."""
+        chart = self.planes.currentIndex() == 0 and not self.as_fsm
+        for action in (*self.tools.values(), self.pan_action, self.page_action, self.duplicate_action):
+            action.setEnabled(chart and not (self.scene.paged and action in self.tools.values()))
+        self.arrange_action.setEnabled(not (chart and self.scene.paged))
+
+    def fsm_refresh(self, selected=None, to=None):
+        """Draw the graph again from the chart, and show a state in the panel."""
+        self.fsm_scene.load(self.chart, selected)
+        self.fsm_scene.show_problems(self.problems)
+        self.fsm_show(selected, to)
+
+    def fsm_show(self, state, to=None):
+        block = self.chart.blocks.get(state) if state in self.fsm_scene.states else None
+        self.fsm_panel.show_state(block, [b.name for b in self.chart.ordered_states()], self.chart.reset_state == state,
+                                  self.fsm_scene.moves.get(state, ((), ())), to)
+        self.block_stack.setCurrentWidget(self.fsm_panel)
+        if block is not None:
+            self.tabs.setCurrentWidget(self.block_stack)
+
+    def fsm_selected(self):
+        self.fsm_show(*self.fsm_scene.selected_state())
+
+    def fsm_changed(self, state, key=None, to=None):
+        """The chart was edited from the graph."""
+        self.scene.load(self.chart)
+        self.fsm_refresh(state, to)
+        self.commit(key)
+
+    def fsm_set(self, attr, value):
+        block = self.fsm_panel.block
+        if block is None or getattr(block, attr) == value:
+            return
+        setattr(block, attr, value)
+        self.scene.refresh_block(block.id)
+        item = self.fsm_scene.states.get(block.id)
+        if item is not None:
+            item.measure()
+            item.update()
+        try:                                    # arrows carry names, and actions can make a graph impossible
+            self.fsm_scene.moves = {b.id: moves_of(self.chart, b.id) for b in self.chart.states()}
+            self.fsm_scene.draw_arrows()
+        except FsmError:
+            pass
+        self.commit((block.id, attr))
+
+    def fsm_reset(self):
+        self.chart.reset_state = self.fsm_panel.block.id
+        self.fsm_changed(self.fsm_panel.block.id)
+
+    def fsm_moves(self, rules, transitions):
+        """Write the panel's table to the chart, or say what is wrong and leave the chart as it is."""
+        block = self.fsm_panel.block
+        try:
+            if never := never_taken(transitions):
+                t = transitions[never[0]]
+                raise FsmError(f"The transition to {t.to} on '{t.condition or 'always'}' can never happen: those before "
+                               "it cover every case. Give it a condition, or move it up.")
+            set_moves(self.chart, block.id, rules, transitions)
+        except ValueError as err:
+            self.fsm_panel.tell(str(err))
+            return
+        settle(self.chart, block.id)
+        QTimer.singleShot(0, lambda: self.fsm_changed(block.id))    # not while the table is still sending
+
+    def fsm_link(self, src, dst):
+        name, to = self.chart.blocks[src].name, self.chart.blocks[dst].name
+        text, ok = QInputDialog.getText(self, f"{name} to {to}", "Condition (blank: whenever no other one holds)")
+        if not ok:
+            return
+        rules, transitions = self.fsm_scene.moves[src]
+        new = Transition(to, text.strip())
+        try:
+            together = [*transitions, new]
+            if never_taken(together):           # the others cover every case, so it has to come first
+                together = [new, *transitions]
+                if never := never_taken(together):
+                    raise FsmError(f"{name} would then never go to {together[never[0]].to}. Change the condition of its "
+                                   "other transitions first.")
+            set_moves(self.chart, src, rules, together)
+        except ValueError as err:
+            QMessageBox.warning(self, "Cannot add this transition", str(err))
+            return
+        settle(self.chart, src)
+        self.fsm_changed(src, to=to)
+
+    def fsm_add_state(self, pos):
+        if self.fsm_scene.states:
+            self.fsm_scene.remember_places()
+        low = max((b.y for b in self.chart.blocks.values()), default=-120)
+        block = self.chart.add_block(STATE, 0, low + 160)
+        self.chart.connect(block.id, "out", block.id)       # it stays until it has a transition
+        self.chart.fsm_places[str(block.id)] = [round(pos.x(), -1), round(pos.y(), -1)]
+        self.fsm_changed(block.id)
+        self.fsm_panel.name.setFocus()
+        self.fsm_panel.name.selectAll()
+
+    def fsm_delete(self):
+        states = [i.block.id for i in self.fsm_scene.selectedItems() if hasattr(i, "block")]
+        arrows = [(i.src, self.chart.blocks[i.dst].name) for i in self.fsm_scene.selectedItems()
+                  if hasattr(i, "transitions") and i.src not in states]
+        try:
+            for src, to in arrows:
+                rules, transitions = moves_of(self.chart, src)
+                set_moves(self.chart, src, rules, [t for t in transitions if t.to != to])
+                settle(self.chart, src)
+            for state in states:
+                remove_state(self.chart, state)
+        except FsmError as err:
+            self.chart = Chart.from_json(self.history[self.position])
+            QMessageBox.warning(self, "Cannot delete", str(err))
+        self.fsm_changed(arrows[0][0] if arrows and not states else None)
+
+    def export_fsm(self):
+        try:
+            text = from_chart(self.chart).to_json() + "\n"
+        except FsmError as err:
+            QMessageBox.warning(self, "Cannot export a state machine", str(err))
+            return
+        start = Path(self._folder()) / f"{self.chart.module}.fsm.json"
+        name, _ = QFileDialog.getSaveFileName(self, "Export state machine", str(start), FSM_FILTER)
+        if name:
+            self._write(name, text)
 
     def set_tool(self, kind):
         if kind in self.tools and self.scene.paged:
@@ -654,8 +848,7 @@ class MainWindow(QMainWindow):
         self.set_tool(None)
         self.scene.set_sheet(self.window_shape())
         self.scene.set_paged(on)
-        for action in (*self.tools.values(), self.arrange_action):
-            action.setEnabled(not on)
+        self.update_forms()
         self.selection_changed()
         self.scene.show_problems(self.problems)
         chosen = self.scene.selected_blocks()
@@ -679,6 +872,9 @@ class MainWindow(QMainWindow):
 
     def fit(self, block=None):
         """Show the whole chart or, in the page view, the current page or the one with a block."""
+        if self.front() is not self.view:
+            self.front().fit()
+            return
         if not self.scene.pages:
             self.view.fit()
         else:
@@ -740,12 +936,15 @@ class MainWindow(QMainWindow):
         self.saved = self.history[0]
         self.show_chart(chart)
         self.show_page(0) if self.scene.pages else self.view.fit()
+        self.fsm_view.fit()
 
     def show_chart(self, chart, selected=(), selected_data=()):
         self.set_tool(None)
         self.chart = chart
         self.scene.load(chart, selected)
         self.data_scene.load(chart.data_plane or DataPlane(), selected_data)
+        if self.as_fsm:
+            self.fsm_refresh(next(iter(selected), None))
         self.signal_panel.load()
         self.module_panel.load()
         self.logic_panel.load()
@@ -774,7 +973,8 @@ class MainWindow(QMainWindow):
         if 0 <= self.position + step < len(self.history):
             self.position += step
             self.last_key = None
-            keep = [b.id for b in self.scene.selected_blocks()]
+            keep = [self.fsm_scene.selected_state()[0]] if self.as_fsm else \
+                [b.id for b in self.scene.selected_blocks()]
             keep_data = [b.id for b in self.data_scene.selected_blocks()]
             self.show_chart(Chart.from_json(self.history[self.position]), keep, keep_data)
 
@@ -789,6 +989,8 @@ class MainWindow(QMainWindow):
         self.redo_action.setEnabled(self.position < len(self.history) - 1)
 
     def selection_changed(self):
+        if self.as_fsm:                 # the panel shows what is selected in the graph
+            return
         blocks = self.scene.selected_blocks()
         block = blocks[0] if len(blocks) == 1 else None
         if block is not self.block_panel.block or block is None:
@@ -799,11 +1001,13 @@ class MainWindow(QMainWindow):
 
     # ---- data plane
     def plane_changed(self, index):
-        (self.data_pane.view if index == 1 else self.view).setFocus()
+        self.front().setFocus()
+        self.update_forms()
+        self.show_zoom()
         if index == 1:
             self.data_selected(next(iter(self.data_scene.selected_blocks()), None))
         else:
-            self.block_stack.setCurrentWidget(self.block_panel)
+            self.block_stack.setCurrentWidget(self.fsm_panel if self.as_fsm else self.block_panel)
 
     def data_selected(self, block):
         if self.planes.currentIndex() != 1:
@@ -872,6 +1076,7 @@ class MainWindow(QMainWindow):
             self.preview.setPlainText(text)
             bar.setValue(at)
         self.scene.show_problems(self.problems)
+        self.fsm_scene.show_problems(self.problems)
         self.data_scene.show_analysis(self.analysis, self.problems)
         if self.data_panel.block is not None:
             self.data_panel.set_type(self.type_of(self.data_panel.block))
@@ -893,7 +1098,13 @@ class MainWindow(QMainWindow):
             self.data_pane.view.centerOn(self.data_scene.items_by_id[bid[1]])
             return
         if bid in self.scene.blocks:
-            self.planes.setCurrentIndex(0)
+            if self.as_fsm and bid in self.fsm_scene.states:
+                self.planes.setCurrentIndex(0)
+                self.fsm_scene.clearSelection()
+                self.fsm_scene.states[bid].setSelected(True)
+                self.fsm_view.centerOn(self.fsm_scene.states[bid])
+                return
+            self.show_form(0)
             self.scene.clearSelection()
             self.scene.blocks[bid].setSelected(True)
             if self.view.transform().m11() < 0.6:       # too small to read
@@ -916,7 +1127,7 @@ class MainWindow(QMainWindow):
 
     def open(self):
         if self.confirm_discard():
-            name, _ = QFileDialog.getOpenFileName(self, "Open chart", self._folder(), FILTER)
+            name, _ = QFileDialog.getOpenFileName(self, "Open chart", self._folder(), OPEN_FILTER)
             if name:
                 self.open_path(name)
 
@@ -1029,6 +1240,12 @@ class MainWindow(QMainWindow):
                 self.data_edited()
                 self.data_pane.view.fit()
             return
+        if self.as_fsm:
+            self.chart.fsm_places = {}
+            self.fsm_refresh(self.fsm_scene.selected_state()[0])
+            self.fsm_view.fit()
+            self.commit()
+            return
         if self.chart.blocks:
             arrange(self.chart)
             self.scene.load(self.chart)
@@ -1044,7 +1261,12 @@ class MainWindow(QMainWindow):
             self.import_python_file(path)
             return
         try:
-            chart = Chart.from_json(Path(path).read_text(encoding="utf-8"))
+            text = Path(path).read_text(encoding="utf-8")
+            if str(path).endswith(".fsm.json"):
+                self.show_imported(to_chart(Fsm.from_json(text)), [])
+                self.show_form(1)
+                return
+            chart = Chart.from_json(text)
         except (OSError, ValueError) as err:
             QMessageBox.warning(self, "Cannot open chart", f"{Path(path).name}: {err}")
             return
@@ -1166,7 +1388,34 @@ class MainWindow(QMainWindow):
         if name and not self.write_picture(name):
             QMessageBox.warning(self, "Cannot save", f"Could not write {name}")
 
+    def write_graph(self, name):
+        """The state graph as PNG or SVG."""
+        scene, svg = self.fsm_scene, name.lower().endswith(".svg")
+        selected, scene.loading, scene.exporting = scene.selectedItems(), True, True
+        scene.clearSelection()
+        rect = scene.itemsBoundingRect().adjusted(-20, -20, 20, 20)
+        if svg:
+            target = QSvgGenerator()
+            target.setFileName(name)
+            target.setSize(rect.size().toSize())
+            target.setViewBox(QRectF(0, 0, rect.width(), rect.height()))
+        else:
+            target = QImage((rect.size() * 2).toSize(), QImage.Format.Format_RGB32)
+        painter = QPainter()
+        ok = painter.begin(target)
+        if ok:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            scene.render(painter, source=rect)
+            painter.end()
+            ok = svg or target.save(name)
+        for item in selected:
+            item.setSelected(True)
+        scene.loading = scene.exporting = False
+        return ok
+
     def write_picture(self, name):
+        if self.as_fsm:
+            return self.write_graph(name)
         pdf = name.lower().endswith(".pdf")
         sheet, where = self.scene.sheet, self.view.save_place()
         if pdf:
@@ -1215,6 +1464,8 @@ class MainWindow(QMainWindow):
             self.refresh_timer.stop()
             self.shape_timer.stop()
             self.scene.shut_down()
+            self.fsm_scene.blockSignals(True)       # clearing a selection while closing would call back
+            self.data_scene.blockSignals(True)
             event.accept()
         else:
             event.ignore()
