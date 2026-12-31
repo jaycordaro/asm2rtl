@@ -1,7 +1,7 @@
 # asm2rtl and rtl2asm
 
-**asm2rtl** creates SystemVerilog output from algorithmic state machine charts or finite 
-state machine charts that you draw.  It also supports Python export.
+**asm2rtl** creates SystemVerilog output from algorithmic state machine (ASM) charts or finite 
+state machine (FSM) charts that you draw.  It also supports Python export.
 **rtl2asm** imports an existing state machine written in Verilog or SystemVerilog and 
 converts it to and ASM or FSM diagram.  Useful for learning and understanding complex state machines
 or documenting state machines in architecture documents.
