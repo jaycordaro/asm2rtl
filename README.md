@@ -67,7 +67,7 @@ controller becomes a chart. You need `spi_slave.sv` from that repository to simu
 
 ## Drawing
 
-Read a chart from one state to the next. The current state's actions run first.
+Draw a chart from one state to the next. The current state's actions run first.
 Follow each decision and apply the conditional outputs on the selected path.
 All of this happens in one cycle, even if the path crosses several boxes.
 
